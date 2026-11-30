@@ -369,7 +369,11 @@ class PaymentService:  # pylint: disable=too-few-public-methods
         payment_account = PaymentAccount.find_by_id(invoice.payment_account_id)
         cls._validate_switch_allowed(current_method, new_method, payment_account)
 
-        if not CodeService.is_payment_method_valid_for_corp_type(invoice.corp_type_code, new_method):
+        is_valid = CodeService.is_payment_method_valid_for_corp_type(invoice.corp_type_code, new_method)
+        # CC switches are paid by DIRECT_PAY, so DIRECT_PAY is allowed wherever CC is.
+        if not is_valid and new_method == PaymentMethod.DIRECT_PAY.value:
+            is_valid = CodeService.is_payment_method_valid_for_corp_type(invoice.corp_type_code, PaymentMethod.CC.value)
+        if not is_valid:
             raise BusinessException(Error.INVALID_PAYMENT_METHOD)
 
         invoice_reference = InvoiceReference.find_active_reference_by_invoice_id(invoice.id)
@@ -446,14 +450,8 @@ class PaymentService:  # pylint: disable=too-few-public-methods
             return
         if current_method not in (PaymentMethod.ONLINE_BANKING.value, PaymentMethod.CC.value):
             raise BusinessException(Error.INVALID_PAYMENT_METHOD)
-        # A CC request registers as DIRECT_PAY (direct sale); a CC invoice needs DIRECT_PAY to differ from itself.
-        new_method = (
-            PaymentMethod.CC.value
-            if current_method == PaymentMethod.ONLINE_BANKING.value
-            else PaymentMethod.DIRECT_PAY.value
-        )
         cls._convert_invoice_payment_method(
-            invoice, {"paymentInfo": {"methodOfPayment": new_method}}, cancel_cfs_invoice=True
+            invoice, {"paymentInfo": {"methodOfPayment": PaymentMethod.DIRECT_PAY.value}}, cancel_cfs_invoice=True
         )
 
     @classmethod
