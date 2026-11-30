@@ -507,6 +507,27 @@ def test_post_invoice_payment_link_emails_admins_and_coordinators(session, clien
     assert InvoicePaymentLinkModel.query.filter_by(invoice_id=invoice.id).count() == 1
 
 
+def test_post_invoice_payment_link_without_email(session, client, jwt, app):
+    """With sendEmail false the link is issued and returned but nothing is emailed."""
+    _, invoice = _real_account_ob_invoice()
+    headers = {"Authorization": f"Bearer {jwt.create_jwt(get_claims(role=Role.SYSTEM.value), token_header)}"}
+
+    with (
+        patch("pay_api.services.payment_link.get_account_admin_and_coordinator_emails") as mock_emails,
+        patch("pay_api.services.payment_link.gcp_queue_publisher.publish_to_queue") as mock_publish,
+        patch(CFS_GET_INVOICE, return_value={"amount_due": 50}),
+        patch(CFS_REVERSE),
+    ):
+        rv = client.post(
+            f"/api/v1/payment-requests/{invoice.id}/payment-links", headers=headers, json={"sendEmail": False}
+        )
+
+    assert rv.status_code == HTTPStatus.CREATED
+    assert rv.json["paymentUrl"]
+    mock_emails.assert_not_called()
+    mock_publish.assert_not_called()
+
+
 def test_post_invoice_payment_link_rejects_stub_account_and_paid_invoice(session, client, jwt, app):
     """Only unpaid invoices on real accounts can be sent a link."""
     _, paid = _real_account_ob_invoice()

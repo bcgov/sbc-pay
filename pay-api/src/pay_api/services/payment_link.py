@@ -80,8 +80,8 @@ class PaymentLinkService:
         return invoice_dto
 
     @classmethod
-    def create_for_invoice(cls, invoice_id: int) -> dict:
-        """Issue a payment link for an existing unpaid invoice on a real account and email its admins/coordinators."""
+    def create_for_invoice(cls, invoice_id: int, send_email: bool = True) -> dict:
+        """Issue a payment link for an existing unpaid invoice on a real account, optionally emailing admins/coordinators."""
         invoice = InvoiceModel.find_by_id(invoice_id)
         if not invoice or invoice.invoice_status_code not in (
             InvoiceStatus.CREATED.value,
@@ -114,6 +114,8 @@ class PaymentLinkService:
         cls.resolve_token(link.token, allow_linked=True)  # raises if the existing link has expired
 
         payment_url = cls._build_url(link.token)
+        if not send_email:
+            return {"paymentUrl": payment_url}
         emails = get_account_admin_and_coordinator_emails(payment_account.auth_account_id)
         if emails:
             ttl_days = CodeService.get_payment_link_ttl_days(invoice.corp_type_code)
