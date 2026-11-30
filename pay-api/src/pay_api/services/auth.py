@@ -167,11 +167,10 @@ def get_account_admin_users(auth_account_id, use_service_account=False, **kwargs
     ).json()
 
 
-def get_account_admin_and_coordinator_emails(auth_account_id) -> list[str]:
-    """Return the emails of an org's active admins and coordinators, read with the service account."""
+def get_account_admin_emails(auth_account_id) -> list[str]:
+    """Return the emails of an org's active admins, read with the service account."""
     response = RestService.get(
-        current_app.config.get("AUTH_API_ENDPOINT")
-        + f"orgs/{auth_account_id}/members?status=ACTIVE&roles=ADMIN,COORDINATOR",
+        current_app.config.get("AUTH_API_ENDPOINT") + f"orgs/{auth_account_id}/members?status=ACTIVE&roles=ADMIN",
         get_service_account_token(),
         AuthHeaderType.BEARER,
         ContentType.JSON,

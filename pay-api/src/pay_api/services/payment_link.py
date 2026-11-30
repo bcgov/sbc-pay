@@ -33,7 +33,7 @@ from pay_api.models import InvoicePaymentLink as InvoicePaymentLinkModel
 from pay_api.models import PaymentAccount as PaymentAccountModel
 from pay_api.models import db
 from pay_api.services import gcp_queue_publisher
-from pay_api.services.auth import check_auth, get_account_admin_and_coordinator_emails
+from pay_api.services.auth import check_auth, get_account_admin_emails
 from pay_api.services.code import Code as CodeService
 from pay_api.services.invoice import Invoice as InvoiceService
 from pay_api.services.payment_account import PaymentAccount as PaymentAccountService
@@ -81,7 +81,7 @@ class PaymentLinkService:
 
     @classmethod
     def create_for_invoice(cls, invoice_id: int, send_email: bool = True) -> dict:
-        """Issue a payment link for an existing unpaid invoice on a real account, optionally emailing admins/coordinators."""
+        """Issue a payment link for an existing unpaid invoice on a real account, optionally emailing its admins."""
         invoice = InvoiceModel.find_by_id(invoice_id)
         if not invoice or invoice.invoice_status_code not in (
             InvoiceStatus.CREATED.value,
@@ -116,7 +116,7 @@ class PaymentLinkService:
         payment_url = cls._build_url(link.token)
         if not send_email:
             return {"paymentUrl": payment_url}
-        emails = get_account_admin_and_coordinator_emails(payment_account.auth_account_id)
+        emails = get_account_admin_emails(payment_account.auth_account_id)
         if emails:
             ttl_days = CodeService.get_payment_link_ttl_days(invoice.corp_type_code)
             expiry = link.created_at + timedelta(days=ttl_days)

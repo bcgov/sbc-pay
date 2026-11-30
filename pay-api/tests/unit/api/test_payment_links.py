@@ -467,7 +467,7 @@ CFS_REVERSE = "pay_api.services.cfs_service.CFSService.reverse_invoice"
 
 def _issue_link(invoice_id: int) -> str:
     with (
-        patch("pay_api.services.payment_link.get_account_admin_and_coordinator_emails", return_value=[]),
+        patch("pay_api.services.payment_link.get_account_admin_emails", return_value=[]),
         patch(CFS_GET_INVOICE, return_value={"amount_due": 50}),
         patch(CFS_REVERSE),
     ):
@@ -484,15 +484,15 @@ def test_post_invoice_payment_link_requires_system_role(session, client, jwt, ap
     assert rv.status_code in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN)
 
 
-def test_post_invoice_payment_link_emails_admins_and_coordinators(session, client, jwt, app):
-    """The link is emailed to the account's admins and coordinators; calling again reuses the same link."""
+def test_post_invoice_payment_link_emails_admins(session, client, jwt, app):
+    """The link is emailed to the account's admins; calling again reuses the same link."""
     _, invoice = _real_account_ob_invoice()
     headers = {"Authorization": f"Bearer {jwt.create_jwt(get_claims(role=Role.SYSTEM.value), token_header)}"}
 
     with (
         patch(
-            "pay_api.services.payment_link.get_account_admin_and_coordinator_emails",
-            return_value=["admin@example.com", "coord@example.com"],
+            "pay_api.services.payment_link.get_account_admin_emails",
+            return_value=["admin@example.com", "admin2@example.com"],
         ),
         patch("pay_api.services.payment_link.gcp_queue_publisher.publish_to_queue") as mock_publish,
         patch(CFS_GET_INVOICE, return_value={"amount_due": 50}),
@@ -503,7 +503,7 @@ def test_post_invoice_payment_link_emails_admins_and_coordinators(session, clien
 
     assert first.status_code == HTTPStatus.CREATED
     assert first.json["paymentUrl"] == second.json["paymentUrl"]
-    assert mock_publish.call_args.args[0].payload["emailAddresses"] == "admin@example.com,coord@example.com"
+    assert mock_publish.call_args.args[0].payload["emailAddresses"] == "admin@example.com,admin2@example.com"
     assert InvoicePaymentLinkModel.query.filter_by(invoice_id=invoice.id).count() == 1
 
 
@@ -513,7 +513,7 @@ def test_post_invoice_payment_link_without_email(session, client, jwt, app):
     headers = {"Authorization": f"Bearer {jwt.create_jwt(get_claims(role=Role.SYSTEM.value), token_header)}"}
 
     with (
-        patch("pay_api.services.payment_link.get_account_admin_and_coordinator_emails") as mock_emails,
+        patch("pay_api.services.payment_link.get_account_admin_emails") as mock_emails,
         patch("pay_api.services.payment_link.gcp_queue_publisher.publish_to_queue") as mock_publish,
         patch(CFS_GET_INVOICE, return_value={"amount_due": 50}),
         patch(CFS_REVERSE),
@@ -607,7 +607,7 @@ def test_issuing_link_cancels_cas_invoice_and_moves_to_direct_pay(session, clien
     _, invoice = _real_account_ob_invoice()
 
     with (
-        patch("pay_api.services.payment_link.get_account_admin_and_coordinator_emails", return_value=[]),
+        patch("pay_api.services.payment_link.get_account_admin_emails", return_value=[]),
         patch(CFS_GET_INVOICE, return_value={"amount_due": 50}),
         patch(CFS_REVERSE) as mock_reverse,
     ):
@@ -643,7 +643,7 @@ def test_issuing_link_for_cc_invoice_cancels_cas_invoice_and_moves_to_direct_pay
     factory_invoice_reference(invoice.id, invoice_number=f"REG{invoice.id}").save()
 
     with (
-        patch("pay_api.services.payment_link.get_account_admin_and_coordinator_emails", return_value=[]),
+        patch("pay_api.services.payment_link.get_account_admin_emails", return_value=[]),
         patch(CFS_GET_INVOICE, return_value={"amount_due": 50}),
         patch(CFS_REVERSE) as mock_reverse,
     ):

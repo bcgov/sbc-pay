@@ -89,7 +89,7 @@ def post_invoice():
 @cross_origin(methods=["POST"])
 @_jwt.requires_roles([Role.SYSTEM.value])
 def post_invoice_payment_link(invoice_id: int):
-    """Issue a payment link for an existing unpaid invoice; emails the account's admins and coordinators by default."""
+    """Issue a payment link for an existing unpaid invoice; emails the account's admins by default."""
     send_email = (request.get_json(silent=True) or {}).get("sendEmail", True)
     try:
         response = PaymentLinkService.create_for_invoice(invoice_id, send_email=send_email is not False)

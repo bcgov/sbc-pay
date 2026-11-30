@@ -24,7 +24,7 @@ from werkzeug.exceptions import HTTPException
 
 from pay_api.services.auth import (
     check_auth,
-    get_account_admin_and_coordinator_emails,
+    get_account_admin_emails,
     get_account_info_with_contact,
 )
 from pay_api.utils.constants import EDIT_ROLE, VIEW_ROLE
@@ -199,12 +199,12 @@ def test_check_auth_never_forwards_linking_key_without_explicit_opt_in(app, sess
         assert mock_get.call_args.kwargs["additional_headers"] is None
 
 
-def test_get_account_admin_and_coordinator_emails(app):
-    """Active admins' and coordinators' first contact emails are returned; members without one are skipped."""
+def test_get_account_admin_emails(app):
+    """Active admins' first contact emails are returned; members without one are skipped."""
     members = {
         "members": [
             {"user": {"contacts": [{"email": "admin@example.com"}, {"email": "second@example.com"}]}},
-            {"user": {"contacts": [{"email": "coord@example.com"}]}},
+            {"user": {"contacts": [{"email": "admin2@example.com"}]}},
             {"user": {"contacts": []}},
             {"user": {"contacts": [{"email": None}]}},
             {"user": None},
@@ -216,15 +216,15 @@ def test_get_account_admin_and_coordinator_emails(app):
         patch("pay_api.services.auth.RestService.get") as mock_get,
     ):
         mock_get.return_value.json.return_value = members
-        emails = get_account_admin_and_coordinator_emails("1234")
+        emails = get_account_admin_emails("1234")
 
-    assert emails == ["admin@example.com", "coord@example.com"]
+    assert emails == ["admin@example.com", "admin2@example.com"]
     url, token = mock_get.call_args.args[:2]
-    assert url.endswith("orgs/1234/members?status=ACTIVE&roles=ADMIN,COORDINATOR")
+    assert url.endswith("orgs/1234/members?status=ACTIVE&roles=ADMIN")
     assert token == "sa-token"  # noqa: S105
 
 
-def test_get_account_admin_and_coordinator_emails_no_members(app):
+def test_get_account_admin_emails_no_members(app):
     """An org with no matching members yields no recipients."""
     with (
         app.app_context(),
@@ -232,4 +232,4 @@ def test_get_account_admin_and_coordinator_emails_no_members(app):
         patch("pay_api.services.auth.RestService.get") as mock_get,
     ):
         mock_get.return_value.json.return_value = {}
-        assert get_account_admin_and_coordinator_emails("1234") == []
+        assert get_account_admin_emails("1234") == []
