@@ -222,7 +222,8 @@ class PaymentLinkService:
         """
         link = cls.resolve_token(token, allow_linked=True)
         # Guests holding the link can read the summary; signed-in callers must have access to the account.
-        is_guest = _get_token() is None
+        # The shared nuxt $payApi sends "Bearer undefined" when nobody is signed in.
+        is_guest = _get_token() in (None, "undefined", "null")
         skip_auth = link.linked_at is None or is_guest
         try:
             invoice = InvoiceService.find_by_id(link.invoice_id, skip_auth_check=skip_auth)
