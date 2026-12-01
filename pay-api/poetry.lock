@@ -2837,7 +2837,7 @@ jaeger-client = "*"
 type = "git"
 url = "https://github.com/bcgov/sbc-common-components.git"
 reference = "master"
-resolved_reference = "da7c83ab2c85111e88d2f5493ee99e56c5aa4345"
+resolved_reference = "3227a034dcaa3d3f581ad0cc7d331a2cd61cbcf3"
 subdirectory = "python"
 
 [[package]]
