@@ -71,6 +71,26 @@ class PaymentDetails:
     previous_payment: str = None
 
 
+@dataclass(frozen=True)
+class AccountNotificationRule:
+    """What a system-sent account notification needs before it goes out."""
+
+    message_type: QueueMessageTypes
+    required_payment_method: str | None = None
+    allowed_data_keys: frozenset[str] = frozenset()
+
+
+# Notifications send_account_notification may queue, keyed by the type the caller passes.
+ACCOUNT_NOTIFICATIONS: dict[str, AccountNotificationRule] = {
+    # STRR online banking removal (#35032): only after the account is switched to credit card.
+    QueueMessageTypes.STRR_ONLINE_BANKING_REMOVED.name: AccountNotificationRule(
+        message_type=QueueMessageTypes.STRR_ONLINE_BANKING_REMOVED,
+        required_payment_method=PaymentMethod.DIRECT_PAY.value,
+        allowed_data_keys=frozenset({"hasOtherProducts"}),
+    ),
+}
+
+
 class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-public-methods
     """Service to manage Payment Account model related operations."""
 
@@ -854,3 +874,26 @@ class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-
             payload = pa_service.create_account_event_payload(QueueMessageTypes.EFT_AVAILABLE_NOTIFICATION.value)
             pa_service._publish_queue_message(payload, QueueMessageTypes.EFT_AVAILABLE_NOTIFICATION.value)
         return pa_service
+
+    @classmethod
+    def send_account_notification(cls, auth_account_id: str, notification_type: str, data: dict | None = None) -> None:
+        """Queue an account-mailer email for one account, for system-run notification campaigns.
+
+        Only types in ACCOUNT_NOTIFICATIONS can be sent, each with the payment method the account must
+        already be on (so e.g. a "has changed to credit card" email can't go out before the switch) and
+        the extra payload keys it accepts.
+        """
+        if not isinstance(notification_type, str) or not (rule := ACCOUNT_NOTIFICATIONS.get(notification_type)):
+            raise BusinessException(Error.INVALID_REQUEST)
+        if data is not None and not isinstance(data, dict):
+            raise BusinessException(Error.INVALID_REQUEST)
+        pay_account: PaymentAccountModel = PaymentAccountModel.find_by_auth_account_id(auth_account_id)
+        if not pay_account:
+            raise BusinessException(Error.INVALID_ACCOUNT_ID)
+        if rule.required_payment_method and pay_account.payment_method != rule.required_payment_method:
+            raise BusinessException(Error.INVALID_PAYMENT_METHOD)
+        pa_service = cls.find_by_id(pay_account.id)
+        message_type = rule.message_type.value
+        payload = pa_service.create_account_event_payload(message_type)
+        payload.update({key: value for key, value in (data or {}).items() if key in rule.allowed_data_keys})
+        pa_service._publish_queue_message(payload, message_type)
