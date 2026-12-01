@@ -2300,4 +2300,4 @@ def test_account_notification_requires_system(session, client, jwt, app):
         headers=headers,
     )
 
-    assert rv.status_code == 403
+    assert rv.status_code == 401
