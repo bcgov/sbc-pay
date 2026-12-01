@@ -136,7 +136,10 @@ def patch_account(account_number: str):
 @cross_origin()
 @_jwt.has_one_of_roles([Role.SYSTEM.value])
 def post_account_email_notification(account_number: str):
-    """Queue an account-mailer email for the account, e.g. {"notificationType": "STRR_ONLINE_BANKING_REMOVED","data": { "hasOtherProducts": true }」."""
+    """Queue an account-mailer email for the account.
+
+    e.g. {"notificationType": "ONLINE_BANKING_REMOVED", "data": {"productCode": "STRR", "hasOtherProducts": true}}
+    """
     current_app.logger.info("<post_account_email_notification")
     request_json = request.get_json(silent=True) or {}
     try:

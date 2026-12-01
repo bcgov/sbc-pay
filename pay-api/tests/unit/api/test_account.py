@@ -44,6 +44,7 @@ from pay_api.utils.enums import (
     LineItemStatus,
     PaymentMethod,
     PaymentStatus,
+    Product,
     QueueSources,
     RefundsPartialType,
     RefundStatus,
@@ -2217,8 +2218,12 @@ def test_account_notification_queues_email(session, client, jwt, app, has_other_
             "/api/v1/accounts/35032/email-notifications",
             data=json.dumps(
                 {
-                    "notificationType": QueueMessageTypes.STRR_ONLINE_BANKING_REMOVED.name,
-                    "data": {"hasOtherProducts": has_other_products, "emailAddresses": "someone@example.com"},
+                    "notificationType": QueueMessageTypes.ONLINE_BANKING_REMOVED.name,
+                    "data": {
+                        "productCode": Product.STRR.value,
+                        "hasOtherProducts": has_other_products,
+                        "emailAddresses": "someone@example.com",
+                    },
                 }
             ),
             headers=_system_headers(jwt),
@@ -2227,8 +2232,9 @@ def test_account_notification_queues_email(session, client, jwt, app, has_other_
     assert rv.status_code == 202
     mock_publish.assert_called_once()
     message = mock_publish.call_args.args[0]
-    assert message.message_type == QueueMessageTypes.STRR_ONLINE_BANKING_REMOVED.value
+    assert message.message_type == QueueMessageTypes.ONLINE_BANKING_REMOVED.value
     assert message.payload["accountId"] == "35032"
+    assert message.payload["productCode"] == Product.STRR.value
     assert message.payload["hasOtherProducts"] is has_other_products
     assert "emailAddresses" not in message.payload
 
@@ -2240,7 +2246,7 @@ def test_account_notification_refuses_wrong_payment_method(session, client, jwt,
     with patch("pay_api.services.payment_account.gcp_queue_publisher.publish_to_queue") as mock_publish:
         rv = client.post(
             "/api/v1/accounts/35033/email-notifications",
-            data=json.dumps({"notificationType": QueueMessageTypes.STRR_ONLINE_BANKING_REMOVED.name}),
+            data=json.dumps({"notificationType": QueueMessageTypes.ONLINE_BANKING_REMOVED.name}),
             headers=_system_headers(jwt),
         )
 
@@ -2254,8 +2260,8 @@ def test_account_notification_refuses_wrong_payment_method(session, client, jwt,
         {},
         {"notificationType": "NOT_A_TYPE"},
         {"notificationType": QueueMessageTypes.NSF_LOCK_ACCOUNT.name},
-        {"notificationType": ["STRR_ONLINE_BANKING_REMOVED"]},
-        {"notificationType": QueueMessageTypes.STRR_ONLINE_BANKING_REMOVED.name, "data": ["hasOtherProducts"]},
+        {"notificationType": ["ONLINE_BANKING_REMOVED"]},
+        {"notificationType": QueueMessageTypes.ONLINE_BANKING_REMOVED.name, "data": ["hasOtherProducts"]},
     ],
 )
 def test_account_notification_rejects_bad_request(session, client, jwt, app, body):
@@ -2275,7 +2281,7 @@ def test_account_notification_unknown_account(session, client, jwt, app):
     """Assert an unknown account is rejected."""
     rv = client.post(
         "/api/v1/accounts/999999/email-notifications",
-        data=json.dumps({"notificationType": QueueMessageTypes.STRR_ONLINE_BANKING_REMOVED.name}),
+        data=json.dumps({"notificationType": QueueMessageTypes.ONLINE_BANKING_REMOVED.name}),
         headers=_system_headers(jwt),
     )
 
@@ -2290,7 +2296,7 @@ def test_account_notification_requires_system(session, client, jwt, app):
 
     rv = client.post(
         "/api/v1/accounts/35034/email-notifications",
-        data=json.dumps({"notificationType": QueueMessageTypes.STRR_ONLINE_BANKING_REMOVED.name}),
+        data=json.dumps({"notificationType": QueueMessageTypes.ONLINE_BANKING_REMOVED.name}),
         headers=headers,
     )
 
