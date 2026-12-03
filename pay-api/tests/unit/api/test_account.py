@@ -2208,8 +2208,7 @@ def _system_headers(jwt):
     return {"Authorization": f"Bearer {token}", "content-type": "application/json"}
 
 
-@pytest.mark.parametrize("has_other_products", [True, False])
-def test_account_notification_queues_email(session, client, jwt, app, has_other_products):
+def test_account_notification_queues_email(session, client, jwt, app):
     """Assert a whitelisted notification is queued, passing through only its allowed data keys."""
     factory_payment_account(payment_method_code=PaymentMethod.DIRECT_PAY.value, auth_account_id="35032").save()
 
@@ -2221,7 +2220,6 @@ def test_account_notification_queues_email(session, client, jwt, app, has_other_
                     "notificationType": QueueMessageTypes.ONLINE_BANKING_REMOVED.name,
                     "data": {
                         "productCode": Product.STRR.value,
-                        "hasOtherProducts": has_other_products,
                         "emailAddresses": "someone@example.com",
                     },
                 }
@@ -2235,7 +2233,6 @@ def test_account_notification_queues_email(session, client, jwt, app, has_other_
     assert message.message_type == QueueMessageTypes.ONLINE_BANKING_REMOVED.value
     assert message.payload["accountId"] == "35032"
     assert message.payload["productCode"] == Product.STRR.value
-    assert message.payload["hasOtherProducts"] is has_other_products
     assert "emailAddresses" not in message.payload
 
 
@@ -2261,7 +2258,7 @@ def test_account_notification_refuses_wrong_payment_method(session, client, jwt,
         {"notificationType": "NOT_A_TYPE"},
         {"notificationType": QueueMessageTypes.NSF_LOCK_ACCOUNT.name},
         {"notificationType": ["ONLINE_BANKING_REMOVED"]},
-        {"notificationType": QueueMessageTypes.ONLINE_BANKING_REMOVED.name, "data": ["hasOtherProducts"]},
+        {"notificationType": QueueMessageTypes.ONLINE_BANKING_REMOVED.name, "data": ["productCode"]},
     ],
 )
 def test_account_notification_rejects_bad_request(session, client, jwt, app, body):

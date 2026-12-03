@@ -138,7 +138,7 @@ def patch_account(account_number: str):
 def post_account_email_notification(account_number: str):
     """Queue an account-mailer email for the account.
 
-    e.g. {"notificationType": "ONLINE_BANKING_REMOVED", "data": {"productCode": "STRR", "hasOtherProducts": true}}
+    e.g. {"notificationType": "ONLINE_BANKING_REMOVED", "data": {"productCode": "STRR"}}
     """
     current_app.logger.info("<post_account_email_notification")
     request_json = request.get_json(silent=True) or {}

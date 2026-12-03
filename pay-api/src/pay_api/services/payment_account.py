@@ -83,11 +83,11 @@ class AccountNotificationRule:
 # Notifications send_account_notification may queue, keyed by the type the caller passes.
 ACCOUNT_NOTIFICATIONS: dict[str, AccountNotificationRule] = {
     # A product stops taking online banking (STRR first, #35032): sent once the account is on credit card.
-    # productCode names the product that dropped it; hasOtherProducts adds that the change covers the whole account.
+    # productCode names the product that dropped it.
     QueueMessageTypes.ONLINE_BANKING_REMOVED.name: AccountNotificationRule(
         message_type=QueueMessageTypes.ONLINE_BANKING_REMOVED,
         required_payment_method=PaymentMethod.DIRECT_PAY.value,
-        allowed_data_keys=frozenset({"productCode", "hasOtherProducts"}),
+        allowed_data_keys=frozenset({"productCode"}),
     ),
 }
 
