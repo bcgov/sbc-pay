@@ -408,7 +408,7 @@ class RoutingSlipTask:  # pylint:disable=too-few-public-methods
             .filter(
                 RoutingSlipModel.status == RoutingSlipStatus.WRITE_OFF_AUTHORIZED.value,
                 RoutingSlipModel.remaining_amount == 0,
-                RoutingSlipModel.cas_mismatch.is_not(True),
+                RoutingSlipModel.cas_mismatch.is_(False),
             )
             .all()
         )

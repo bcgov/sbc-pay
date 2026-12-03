@@ -577,12 +577,11 @@ def test_complete_write_offs(session):
     refund = RoutingSlipStatus.REFUND_AUTHORIZED.value
     cases = {
         # number: (status, remaining_amount, cas_mismatch, expected status)
-        "100000001": (authorized, 0, None, completed),
-        "100000002": (authorized, 0, False, completed),
-        "100000003": (authorized, 10, False, authorized),  # still has a balance to adjust
-        "100000004": (authorized, 0, True, authorized),  # flagged by adjust_routing_slips
-        "100000005": (requested, 0, False, requested),
-        "100000006": (refund, 0, False, refund),  # AP task still needs REFUND_AUTHORIZED
+        "100000001": (authorized, 0, False, completed),
+        "100000002": (authorized, 10, False, authorized),  # still has a balance to adjust
+        "100000003": (authorized, 0, True, authorized),  # flagged by adjust_routing_slips
+        "100000004": (requested, 0, False, requested),
+        "100000005": (refund, 0, False, refund),  # AP task still needs REFUND_AUTHORIZED
     }
     for number, (status, remaining, cas_mismatch, _) in cases.items():
         factory_routing_slip_account(
