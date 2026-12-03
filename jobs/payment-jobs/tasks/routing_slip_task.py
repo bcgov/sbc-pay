@@ -395,6 +395,30 @@ class RoutingSlipTask:  # pylint:disable=too-few-public-methods
                 continue
 
     @classmethod
+    def complete_write_offs(cls):
+        """Mark authorized write-offs with nothing left to adjust as WRITE_OFF_COMPLETED.
+
+        Runs after adjust_routing_slips, which zeroes remaining_amount once the CFS receipt is adjusted.
+        Also picks up write-offs adjusted before this step existed. Slips flagged cas_mismatch, or still
+        holding a balance (e.g. skipped for pending invoices), stay WRITE_OFF_AUTHORIZED.
+        """
+        current_app.logger.info("<<complete_write_offs")
+        routing_slips = (
+            db.session.query(RoutingSlipModel)
+            .filter(
+                RoutingSlipModel.status == RoutingSlipStatus.WRITE_OFF_AUTHORIZED.value,
+                RoutingSlipModel.remaining_amount == 0,
+                RoutingSlipModel.cas_mismatch.is_not(True),
+            )
+            .all()
+        )
+        current_app.logger.info(f"Found {len(routing_slips)} write-offs to complete.")
+        for routing_slip in routing_slips:
+            current_app.logger.info(f"Routing slip {routing_slip.number}: write-off completed.")
+            routing_slip.status = RoutingSlipStatus.WRITE_OFF_COMPLETED.value
+        db.session.commit()
+
+    @classmethod
     def _has_pending_invoices(
         cls, routing_slip: RoutingSlipModel, child_routing_slips: list[RoutingSlipModel]
     ) -> tuple[bool, int]:

@@ -558,6 +558,50 @@ def test_receipt_adjustments(session, rs_status):
     assert parent_rs.remaining_amount == 0
     assert parent_rs.cas_mismatch is False
 
+    # Last step of the job: write-offs complete, refunds stay authorized for the AP task.
+    RoutingSlipTask.complete_write_offs()
+    parent_rs = RoutingSlipModel.find_by_number(parent_rs.number)
+    expected_status = (
+        RoutingSlipStatus.WRITE_OFF_COMPLETED.value
+        if rs_status == RoutingSlipStatus.WRITE_OFF_AUTHORIZED.value
+        else RoutingSlipStatus.REFUND_AUTHORIZED.value
+    )
+    assert parent_rs.status == expected_status
+
+
+def test_complete_write_offs(session):
+    """Only authorized write-offs with nothing left to adjust and no cas_mismatch are completed."""
+    authorized = RoutingSlipStatus.WRITE_OFF_AUTHORIZED.value
+    completed = RoutingSlipStatus.WRITE_OFF_COMPLETED.value
+    requested = RoutingSlipStatus.WRITE_OFF_REQUESTED.value
+    refund = RoutingSlipStatus.REFUND_AUTHORIZED.value
+    cases = {
+        # number: (status, remaining_amount, cas_mismatch, expected status)
+        "100000001": (authorized, 0, None, completed),
+        "100000002": (authorized, 0, False, completed),
+        "100000003": (authorized, 10, False, authorized),  # still has a balance to adjust
+        "100000004": (authorized, 0, True, authorized),  # flagged by adjust_routing_slips
+        "100000005": (requested, 0, False, requested),
+        "100000006": (refund, 0, False, refund),  # AP task still needs REFUND_AUTHORIZED
+    }
+    for number, (status, remaining, cas_mismatch, _) in cases.items():
+        factory_routing_slip_account(
+            number=number, status=CfsAccountStatus.ACTIVE.value, total=10, remaining_amount=remaining
+        )
+        rs = RoutingSlipModel.find_by_number(number)
+        rs.status = status
+        rs.cas_mismatch = cas_mismatch
+        rs.save()
+
+    RoutingSlipTask.complete_write_offs()
+
+    for number, (*_, expected) in cases.items():
+        assert RoutingSlipModel.find_by_number(number).status == expected, number
+
+    # Re-running changes nothing.
+    RoutingSlipTask.complete_write_offs()
+    assert RoutingSlipModel.find_by_number("100000001").status == completed
+
 
 def test_receipt_adjustments_amount_mismatch(session):
     """Test routing slip adjustment fails when CFS amount doesn't match."""
