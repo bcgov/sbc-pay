@@ -146,6 +146,7 @@ def run(job_name, argument=None):
                 RoutingSlipTask.process_nsf()
                 RoutingSlipTask.process_correction()
                 RoutingSlipTask.adjust_routing_slips()
+                RoutingSlipTask.complete_write_offs()
             case "EFT":
                 EFTTask.link_electronic_funds_transfers_cfs()
                 EFTTask.reverse_electronic_funds_transfers_cfs()
