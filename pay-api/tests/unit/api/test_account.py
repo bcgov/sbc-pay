@@ -25,6 +25,7 @@ from unittest.mock import patch
 import pytest
 from faker import Faker
 from requests.exceptions import ConnectionError
+from sbc_common_components.utils.enums import QueueMessageTypes
 
 from pay_api.exceptions import ServiceUnavailableException
 from pay_api.models.cfs_account import CfsAccount as CfsAccountModel
@@ -43,6 +44,7 @@ from pay_api.utils.enums import (
     LineItemStatus,
     PaymentMethod,
     PaymentStatus,
+    Product,
     QueueSources,
     RefundsPartialType,
     RefundStatus,
@@ -60,6 +62,7 @@ from tests.utilities.base_test import (
     factory_fee_schedule_model,
     factory_filing_type_model,
     factory_invoice,
+    factory_payment_account,
     factory_payment_line_item,
     factory_refunds_partial,
     get_auth_basic_user,
@@ -2198,3 +2201,100 @@ def test_credit_payment_method_edge_cases(session, client, jwt, app):
     )
 
     assert rv.status_code == 400
+
+
+def _system_headers(jwt):
+    token = jwt.create_jwt(get_claims(role=Role.SYSTEM.value), token_header)
+    return {"Authorization": f"Bearer {token}", "content-type": "application/json"}
+
+
+def test_account_notification_queues_email(session, client, jwt, app):
+    """Assert a whitelisted notification is queued, passing through only its allowed data keys."""
+    factory_payment_account(payment_method_code=PaymentMethod.DIRECT_PAY.value, auth_account_id="35032").save()
+
+    with patch("pay_api.services.payment_account.gcp_queue_publisher.publish_to_queue") as mock_publish:
+        rv = client.post(
+            "/api/v1/accounts/35032/email-notifications",
+            data=json.dumps(
+                {
+                    "notificationType": QueueMessageTypes.ONLINE_BANKING_REMOVED.name,
+                    "data": {
+                        "productCode": Product.STRR.value,
+                        "emailAddresses": "someone@example.com",
+                    },
+                }
+            ),
+            headers=_system_headers(jwt),
+        )
+
+    assert rv.status_code == 202
+    mock_publish.assert_called_once()
+    message = mock_publish.call_args.args[0]
+    assert message.message_type == QueueMessageTypes.ONLINE_BANKING_REMOVED.value
+    assert message.payload["accountId"] == "35032"
+    assert message.payload["productCode"] == Product.STRR.value
+    assert "emailAddresses" not in message.payload
+
+
+def test_account_notification_refuses_wrong_payment_method(session, client, jwt, app):
+    """Assert nothing is queued while the account is not yet on the required payment method."""
+    factory_payment_account(payment_method_code=PaymentMethod.ONLINE_BANKING.value, auth_account_id="35033").save()
+
+    with patch("pay_api.services.payment_account.gcp_queue_publisher.publish_to_queue") as mock_publish:
+        rv = client.post(
+            "/api/v1/accounts/35033/email-notifications",
+            data=json.dumps({"notificationType": QueueMessageTypes.ONLINE_BANKING_REMOVED.name}),
+            headers=_system_headers(jwt),
+        )
+
+    assert rv.status_code == 400
+    mock_publish.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"notificationType": "NOT_A_TYPE"},
+        {"notificationType": QueueMessageTypes.NSF_LOCK_ACCOUNT.name},
+        {"notificationType": ["ONLINE_BANKING_REMOVED"]},
+        {"notificationType": QueueMessageTypes.ONLINE_BANKING_REMOVED.name, "data": ["productCode"]},
+    ],
+)
+def test_account_notification_rejects_bad_request(session, client, jwt, app, body):
+    """Assert unknown or non-whitelisted types and malformed data are rejected without queuing."""
+    factory_payment_account(payment_method_code=PaymentMethod.DIRECT_PAY.value, auth_account_id="35035").save()
+
+    with patch("pay_api.services.payment_account.gcp_queue_publisher.publish_to_queue") as mock_publish:
+        rv = client.post(
+            "/api/v1/accounts/35035/email-notifications", data=json.dumps(body), headers=_system_headers(jwt)
+        )
+
+    assert rv.status_code == 400
+    mock_publish.assert_not_called()
+
+
+def test_account_notification_unknown_account(session, client, jwt, app):
+    """Assert an unknown account is rejected."""
+    rv = client.post(
+        "/api/v1/accounts/999999/email-notifications",
+        data=json.dumps({"notificationType": QueueMessageTypes.ONLINE_BANKING_REMOVED.name}),
+        headers=_system_headers(jwt),
+    )
+
+    assert rv.status_code == 400
+
+
+def test_account_notification_requires_system(session, client, jwt, app):
+    """Assert a non-system caller can't send it."""
+    factory_payment_account(payment_method_code=PaymentMethod.DIRECT_PAY.value, auth_account_id="35034").save()
+    token = jwt.create_jwt(get_claims(role=Role.STAFF.value), token_header)
+    headers = {"Authorization": f"Bearer {token}", "content-type": "application/json"}
+
+    rv = client.post(
+        "/api/v1/accounts/35034/email-notifications",
+        data=json.dumps({"notificationType": QueueMessageTypes.ONLINE_BANKING_REMOVED.name}),
+        headers=headers,
+    )
+
+    assert rv.status_code == 401

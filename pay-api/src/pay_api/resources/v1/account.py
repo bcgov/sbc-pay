@@ -132,6 +132,26 @@ def patch_account(account_number: str):
     return jsonify(response.asdict()), status
 
 
+@bp.route("/<string:account_number>/email-notifications", methods=["POST"])
+@cross_origin()
+@_jwt.has_one_of_roles([Role.SYSTEM.value])
+def post_account_email_notification(account_number: str):
+    """Queue an account-mailer email for the account.
+
+    e.g. {"notificationType": "ONLINE_BANKING_REMOVED", "data": {"productCode": "STRR"}}
+    """
+    current_app.logger.info("<post_account_email_notification")
+    request_json = request.get_json(silent=True) or {}
+    try:
+        PaymentAccountService.send_account_notification(
+            account_number, request_json.get("notificationType"), request_json.get("data")
+        )
+    except BusinessException as exception:
+        return exception.response()
+    current_app.logger.debug(">post_account_email_notification")
+    return jsonify({}), HTTPStatus.ACCEPTED
+
+
 @bp.route("/<string:account_number>", methods=["PUT"])
 @cross_origin()
 @_jwt.has_one_of_roles([Role.SYSTEM.value])
