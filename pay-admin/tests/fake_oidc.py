@@ -27,4 +27,4 @@ class FakeOidc:
 
     def _get_token_info(self, token):  # noqa: ARG002
         """Get token info."""
-        return {"roles": ["admin_view"]}
+        return {"roles": ["pay_admin_view"]}
