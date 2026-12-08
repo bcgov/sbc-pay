@@ -11,18 +11,18 @@ Feature: Keycloak authentication
     Then the result should be false
 
   Scenario: User with correct role can access the application
-    Given a user is logged in with role "admin_view"
-    When we check if the user has access to "admin_view"
+    Given a user is logged in with role "pay_admin_view"
+    When we check if the user has access to "pay_admin_view"
     Then the result should be true
 
   Scenario: User with wrong role cannot access the application
     Given a user is logged in with role "other_role"
-    When we check if the user has access to "admin_view"
+    When we check if the user has access to "pay_admin_view"
     Then the result should be false
 
   Scenario: User without access token cannot access the application
     Given a user is logged in but has no access token
-    When we check if the user has access to "admin_view"
+    When we check if the user has access to "pay_admin_view"
     Then the result should be false
 
   Scenario: Username is returned from the OIDC profile

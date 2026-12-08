@@ -6,14 +6,14 @@ Feature: SecuredView behaviour
 
   Scenario: User with view role only cannot create or edit records
     Given the SecuredView is loaded
-    And a user is logged in with role "admin_view"
+    And a user is logged in with role "pay_admin_view"
     When we check create and edit permissions
     Then create should not be allowed
     And edit should not be allowed
 
   Scenario: User with edit role can create and edit records
     Given the SecuredView is loaded
-    And a user is logged in with roles "admin_view" and "admin_edit"
+    And a user is logged in with roles "pay_admin_view" and "pay_admin_edit"
     When we check create and edit permissions
     Then create should be allowed
     And edit should be allowed
