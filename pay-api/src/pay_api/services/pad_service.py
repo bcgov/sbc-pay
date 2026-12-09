@@ -77,6 +77,11 @@ class PadService(PaymentSystemService, CFSService):
 
     def update_account(self, name: str, cfs_account: CfsAccountModel, payment_info: dict[str, Any]) -> CfsAccountModel:  # noqa: ARG002
         """Update account in CFS."""
+        is_sandbox = current_app.config.get("ENVIRONMENT_NAME") == "sandbox"
+        bank_fields = ("bankInstitutionNumber", "bankTransitNumber", "bankAccountNumber")
+        # Sandbox PAD doesn't need bank details, so a request without them is not a bank change.
+        if is_sandbox and not any(payment_info.get(field) for field in bank_fields):
+            return cfs_account
         bank_info_changed = (
             str(payment_info.get("bankInstitutionNumber")) != cfs_account.bank_number
             or str(payment_info.get("bankTransitNumber")) != cfs_account.bank_branch_number
@@ -84,15 +89,20 @@ class PadService(PaymentSystemService, CFSService):
         )
         # CFS IDs are populated by the CREATE_CFS_ACCOUNTS job; reject bank updates until setup is complete
         # to avoid calling CFS with None party/account/site values.
+        # Sandbox never calls CFS, so its PAD accounts have no CFS IDs.
         cfs_setup_incomplete = not (cfs_account.cfs_party and cfs_account.cfs_account and cfs_account.cfs_site)
-        if bank_info_changed and (cfs_setup_incomplete or cfs_account.status == CfsAccountStatus.PENDING.value):
+        if (
+            bank_info_changed
+            and not is_sandbox
+            and (cfs_setup_incomplete or cfs_account.status == CfsAccountStatus.PENDING.value)
+        ):
             raise BusinessException(Error.CFS_ACCOUNT_SETUP_IN_PROGRESS)
         if bank_info_changed:
             # This means, PAD account details have changed. So update banking details for this CFS account
             # Call cfs service to add new bank info.
             current_app.logger.info(f"Updating PAD account details for {cfs_account}")
 
-            if current_app.config.get("ENVIRONMENT_NAME") == "sandbox":
+            if is_sandbox:
                 current_app.logger.info("Sandbox environment, skipping CFS update.")
                 instrument_number = "1"
             else:

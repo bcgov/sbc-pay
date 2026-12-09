@@ -164,7 +164,7 @@ class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-
         return self._dao.flush()
 
     @classmethod
-    def create(cls, account_request: dict[str, Any] = None, is_sandbox: bool = False) -> PaymentAccount:
+    def create(cls, account_request: dict[str, Any] = None) -> PaymentAccount:
         """Create new payment account record."""
         current_app.logger.debug("<create payment account")
         auth_account_id = account_request.get("accountId")
@@ -174,7 +174,7 @@ class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-
 
         account = PaymentAccountModel()
 
-        PaymentAccount._save_account(account_request, account, is_sandbox)
+        PaymentAccount._save_account(account_request, account)
         PaymentAccount._persist_default_statement_frequency(account.id)
         PaymentAccount._check_and_update_statement_notifications(account)
 
@@ -287,7 +287,6 @@ class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-
         cls,
         account_request: dict[str, any],
         payment_account: PaymentAccountModel,
-        is_sandbox: bool = False,
         scope: Scope = None,
     ):
         """Update and save payment account and CFS account model."""
@@ -341,7 +340,7 @@ class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-
             pay_system = PaymentSystemFactory.create_from_payment_method(payment_method=payment_method)
             details = PaymentDetails(
                 account_request,
-                is_sandbox,
+                current_app.config.get("ENVIRONMENT_NAME") == "sandbox",
                 pay_system,
                 payment_account,
                 payment_info,
@@ -438,8 +437,10 @@ class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-
     def _update_pad_activation_date(cls, cfs_account: CfsAccountModel, details: PaymentDetails):
         """Update PAD activation date."""
         is_pad = details.payment_account.payment_method == PaymentMethod.PAD.value
-        # If the account is created for sandbox env, then set the status to ACTIVE and set pad activation time to now
+        # Sandbox: activate a newly created PAD record now; leave existing records (inactive, frozen) untouched.
         if is_pad and details.is_sandbox:
+            if cfs_account.status != CfsAccountStatus.PENDING.value:
+                return
             cfs_account.status = CfsAccountStatus.ACTIVE.value
             details.payment_account.pad_activation_date = datetime.now(tz=UTC)
         # override payment method for since pad has 3 days wait period
