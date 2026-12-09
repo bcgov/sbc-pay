@@ -441,6 +441,10 @@ def test_update_pad_bank_info_in_sandbox_without_cfs_ids(session, app):
         assert cfs_account.status == CfsAccountStatus.ACTIVE.value
         assert cfs_account.cfs_party is None
 
+        # No bank fields: not a bank change.
+        PadService().update_account(name="Test", cfs_account=cfs_account, payment_info={"methodOfPayment": "PAD"})
+        assert cfs_account.status == CfsAccountStatus.ACTIVE.value
+
         new_payment_info = {
             "bankInstitutionNumber": "002",
             "bankTransitNumber": "11111",
@@ -456,23 +460,6 @@ def test_update_pad_bank_info_in_sandbox_without_cfs_ids(session, app):
         assert updated.bank_branch_number == "11111"
         assert updated.bank_account_number == "9999999999"
         assert updated.payment_instrument_number == "1"
-    finally:
-        app.config["ENVIRONMENT_NAME"] = original_env
-
-
-def test_update_pad_without_bank_info_in_sandbox_is_noop(session, app):
-    """Assert a sandbox PAD update without bank details keeps the current record."""
-    original_env = app.config.get("ENVIRONMENT_NAME")
-    app.config["ENVIRONMENT_NAME"] = "sandbox"
-    try:
-        pad_account = PaymentAccountService.create(get_unlinked_pad_account_payload())
-        cfs_account = CfsAccountModel.find_effective_by_payment_method(pad_account.id, PaymentMethod.PAD.value)
-
-        PadService().update_account(name="Test", cfs_account=cfs_account, payment_info={"methodOfPayment": "PAD"})
-
-        assert cfs_account.status == CfsAccountStatus.ACTIVE.value
-        effective = CfsAccountModel.find_effective_by_payment_method(pad_account.id, PaymentMethod.PAD.value)
-        assert effective.id == cfs_account.id
     finally:
         app.config["ENVIRONMENT_NAME"] = original_env
 

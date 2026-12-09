@@ -437,9 +437,12 @@ class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-
     def _update_pad_activation_date(cls, cfs_account: CfsAccountModel, details: PaymentDetails):
         """Update PAD activation date."""
         is_pad = details.payment_account.payment_method == PaymentMethod.PAD.value
-        # Sandbox: activate a newly created PAD record now; leave existing records (inactive, frozen) untouched.
+        # Sandbox: activate a pending PAD record now (new or copied from prod); leave inactive/frozen ones untouched.
         if is_pad and details.is_sandbox:
-            if cfs_account.status != CfsAccountStatus.PENDING.value:
+            if cfs_account.status not in (
+                CfsAccountStatus.PENDING.value,
+                CfsAccountStatus.PENDING_PAD_ACTIVATION.value,
+            ):
                 return
             cfs_account.status = CfsAccountStatus.ACTIVE.value
             details.payment_account.pad_activation_date = datetime.now(tz=UTC)

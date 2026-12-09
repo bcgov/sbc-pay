@@ -1256,8 +1256,8 @@ def test_create_sandbox_accounts(session, client, jwt, app, test_name, pay_load,
         assert rv.json["cfsAccount"]["status"] == CfsAccountStatus.ACTIVE.value
 
 
-def test_update_sandbox_account_to_pad_without_bank(session, client, jwt, app):
-    """Assert switching an existing sandbox account to PAD needs no bank details and skips the 3-day wait."""
+def test_update_sandbox_pad_account(session, client, jwt, app):
+    """Assert sandbox PUT: PAD without bank details, copied PENDING_PAD_ACTIVATION, and bank change."""
     original_env = app.config.get("ENVIRONMENT_NAME")
     app.config["ENVIRONMENT_NAME"] = "sandbox"
     try:
@@ -1267,15 +1267,33 @@ def test_update_sandbox_account_to_pad_without_bank(session, client, jwt, app):
         payload["accountId"] = 4322
         rv = client.post("/api/v1/accounts", data=json.dumps(payload), headers=headers)
         assert rv.json.get("paymentMethod") == PaymentMethod.DIRECT_PAY.value
+        payment_account_id = rv.json.get("id")
 
+        # Switch to PAD without bank details: active immediately.
         payload["paymentInfo"]["methodOfPayment"] = PaymentMethod.PAD.value
         rv = client.put("/api/v1/accounts/4322", data=json.dumps(payload), headers=headers)
+        assert rv.json.get("paymentMethod") == PaymentMethod.PAD.value
+        assert rv.json["cfsAccount"]["status"] == CfsAccountStatus.ACTIVE.value
+
+        # Prod copy taken during the 3-day wait gets activated on PUT.
+        cfs_account = CfsAccountModel.find_effective_by_payment_method(payment_account_id, PaymentMethod.PAD.value)
+        cfs_account.status = CfsAccountStatus.PENDING_PAD_ACTIVATION.value
+        cfs_account.save()
+        rv = client.put("/api/v1/accounts/4322", data=json.dumps(payload), headers=headers)
+        assert rv.json["cfsAccount"]["status"] == CfsAccountStatus.ACTIVE.value
+
+        # Bank change leaves exactly one effective PAD record.
+        payload["paymentInfo"].update(
+            {"bankInstitutionNumber": "002", "bankTransitNumber": "11111", "bankAccountNumber": "9999999999"}
+        )
+        client.put("/api/v1/accounts/4322", data=json.dumps(payload), headers=headers)
     finally:
         app.config["ENVIRONMENT_NAME"] = original_env
 
-    assert rv.status_code in (200, 202)
-    assert rv.json.get("paymentMethod") == PaymentMethod.PAD.value
-    assert rv.json["cfsAccount"]["status"] == CfsAccountStatus.ACTIVE.value
+    effective = CfsAccountModel.find_effective_by_payment_method(payment_account_id, PaymentMethod.PAD.value)
+    assert effective.id != cfs_account.id
+    assert effective.status == CfsAccountStatus.ACTIVE.value
+    assert effective.bank_number == "002"
 
 
 def test_search_eft_accounts(session, client, jwt, app, admin_users_mock):
