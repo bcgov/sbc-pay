@@ -89,8 +89,8 @@ class SecuredView(sqla.ModelView):
         menu_class_name=None,
         menu_icon_type=None,
         menu_icon_value=None,
-        view_role: str = "admin_view",
-        edit_role: str = "admin_edit",
+        view_role: str = "pay_admin_view",
+        edit_role: str = "pay_admin_edit",
     ):
         """Initialize."""
         super().__init__(
