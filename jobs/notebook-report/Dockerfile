@@ -84,3 +84,4 @@ USER web
 EXPOSE 8080
 
 CMD [ "/bin/sh", "/code/run.sh" ]
+
