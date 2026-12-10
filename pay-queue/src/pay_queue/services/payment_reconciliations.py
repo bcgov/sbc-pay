@@ -756,19 +756,6 @@ def _process_failed_payments(row, error_messages: list[dict[str, any]]) -> tuple
     payment_account = _get_payment_account(row)
     payment_account = PaymentAccountModel.find_by_auth_account_id(payment_account.auth_account_id)
 
-    # If there is a FAILED payment record for this; it means it's a duplicate event. Ignore it.
-    payment = PaymentModel.find_payment_by_invoice_number_and_status(inv_number, PaymentStatus.FAILED.value)
-    if payment:
-        current_app.logger.info("Ignoring duplicate NSF message for invoice : %s ", inv_number)
-        return False, False
-    # If there is an NSF row, it means it's a duplicate NSF event. Ignore it.
-    if NonSufficientFundsService.exists_for_invoice_number(inv_number):
-        current_app.logger.info(
-            "Ignoring duplicate NSF event for account: %s ",
-            payment_account.auth_account_id,
-        )
-        return False, False
-
     # The invoices this reversal undoes: the ones the PAD payment marked as paid (COMPLETED references).
     inv_references: list[InvoiceReferenceModel] = (
         db.session.query(InvoiceReferenceModel)
@@ -776,6 +763,20 @@ def _process_failed_payments(row, error_messages: list[dict[str, any]]) -> tuple
         .filter(InvoiceReferenceModel.invoice_number == inv_number)
         .all()
     )
+
+    # A FAILED payment or an NSF row means this number was returned before. That is a duplicate only if
+    # nothing on the number is marked paid any more. CAS re-debits returned invoices: when a re-debit is
+    # reported paid the references go back to COMPLETED, and a return after that is a new return.
+    returned_before = bool(
+        PaymentModel.find_payment_by_invoice_number_and_status(inv_number, PaymentStatus.FAILED.value)
+    ) or NonSufficientFundsService.exists_for_invoice_number(inv_number)
+    if returned_before and not inv_references:
+        current_app.logger.info(
+            "Ignoring duplicate NSF message for invoice %s, account %s",
+            inv_number,
+            payment_account.auth_account_id,
+        )
+        return False, False
     # Skip invoices that were fully refunded and whose refund credit memo is still unused. CAS applies that credit
     # memo to the reversed invoice automatically, so nothing is owed for them; an NSF would charge the customer
     # for a filing they were refunded. Checked before freezing the account, so a skip has no side effects.
@@ -814,16 +815,15 @@ def _process_failed_payments(row, error_messages: list[dict[str, any]]) -> tuple
         invoice.invoice_status_code = InvoiceStatus.SETTLEMENT_SCHEDULED.value
         invoice.paid = 0
 
-    # A return on an account that is already frozen is a *new* return on a different consolidated
-    # invoice number - the two dedup guards above already rejected a repeat of the same number.
-    # The invoices above still have to be reverted, otherwise they stay PAID and drop out of every
-    # collection path. Only the fee is skipped: the account is already locked and the customer has
-    # already been notified, and whether a second $30 applies is a Finance policy question.
-    if is_already_frozen:
+    # No new NSF fee when the account is already frozen (another number was returned in the same freeze), or
+    # when this number was returned before and CAS re-debited it (its first return already raised the fee).
+    # The invoices above still have to be reverted, otherwise they stay PAID and drop out of every collection path.
+    if is_already_frozen or returned_before:
         # NSF balance (NonSufficientFundsService) only includes invoice numbers with a non_sufficient_funds row.
         # Without it these reverted invoices are owed but not shown, so the account unlocks after paying less.
-        # No fee invoice on a second return, so point at one of the returned invoices (as eft_statement_due_task does).
-        if unrefunded_inv_references:
+        # No fee invoice here, so point at one of the returned invoices (as eft_statement_due_task does).
+        # One row per number is enough: the balance query groups by invoice.
+        if unrefunded_inv_references and not NonSufficientFundsService.exists_for_invoice_number(inv_number):
             NonSufficientFundsModel(
                 invoice_id=unrefunded_inv_references[0].invoice_id,
                 invoice_number=inv_number,
@@ -831,10 +831,13 @@ def _process_failed_payments(row, error_messages: list[dict[str, any]]) -> tuple
                 description=_get_row_value(row, Column.REVERSAL_REASON_DESC),
             ).flush()
         current_app.logger.info(
-            "Account is already FREEZE; reverted the invoices for %s without raising a second NSF fee",
+            "Reverted the invoices for %s without raising a new NSF fee (already frozen: %s, returned before: %s)",
             inv_number,
+            is_already_frozen,
+            returned_before,
         )
-        return False, False
+        # An account that was unlocked in between is frozen again above, so it has to be locked again.
+        return not is_already_frozen, False
 
     # Create an invoice for NSF for this account
     reason_description = _get_row_value(row, Column.REVERSAL_REASON_DESC)

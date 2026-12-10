@@ -31,6 +31,7 @@ from pay_api.models import Credit as CreditModel
 from pay_api.models import FeeSchedule as FeeScheduleModel
 from pay_api.models import Invoice as InvoiceModel
 from pay_api.models import InvoiceReference as InvoiceReferenceModel
+from pay_api.models import NonSufficientFunds as NonSufficientFundsModel
 from pay_api.models import Payment as PaymentModel
 from pay_api.models import PaymentAccount as PaymentAccountModel
 from pay_api.models import PaymentLineItem as PaymentLineItemModel
@@ -1239,6 +1240,145 @@ def test_pad_reversal_on_frozen_account_without_paid_invoices(mock_auth_event, s
     )
     assert nsf_fees == 0
     mock_auth_event.assert_not_called()
+
+
+def _count_nsf_fees(pay_account_id):
+    return (
+        InvoiceModel.query.join(PaymentLineItemModel, PaymentLineItemModel.invoice_id == InvoiceModel.id)
+        .join(FeeScheduleModel, FeeScheduleModel.fee_schedule_id == PaymentLineItemModel.fee_schedule_id)
+        .filter(InvoiceModel.payment_account_id == pay_account_id, FeeScheduleModel.filing_type_code == "NSF")
+        .count()
+    )
+
+
+def _simulate_redebit_paid(invoice_number):
+    """Leave the number as a Fully PAID settlement row would: every reference COMPLETED, every invoice PAID."""
+    for ref in InvoiceReferenceModel.query.filter_by(invoice_number=invoice_number).all():
+        ref.status_code = InvoiceReferenceStatus.COMPLETED.value
+        invoice = InvoiceModel.find_by_id(ref.invoice_id)
+        invoice.invoice_status_code = InvoiceStatus.PAID.value
+        invoice.paid = invoice.total
+        invoice.save()
+        ref.save()
+
+
+@patch("pay_queue.services.payment_reconciliations.AuthEvent.publish_lock_account_event")
+def test_pad_return_after_redebit_relocks_unlocked_account(mock_auth_event, session, app, client):
+    """Assert a number CAS re-debited and that is returned again is processed, and relocks an unlocked account."""
+    cfs_account_number = "1234"
+    pay_account = factory_create_pad_account(status=CfsAccountStatus.ACTIVE.value, account_number=cfs_account_number)
+    invoice_number = "4444444444"
+    invoice = factory_invoice(
+        payment_account=pay_account,
+        total=50,
+        payment_method_code=PaymentMethod.PAD.value,
+        status_code=InvoiceStatus.PAID.value,
+    )
+    factory_payment_line_item(invoice_id=invoice.id, filing_fees=50, total=50)
+    ref_id = factory_invoice_reference(
+        invoice_id=invoice.id, invoice_number=invoice_number, status_code=InvoiceReferenceStatus.COMPLETED.value
+    ).id
+    invoice_id = invoice.id
+    pay_account_id = pay_account.id
+    auth_account_id = pay_account.auth_account_id
+
+    _create_padr_settlement(
+        client, cfs_account_number, "9999999999", invoice_number, 50, file_name="cas_settlement_day6.csv"
+    )
+    assert _count_nsf_fees(pay_account_id) == 1
+
+    # CAS re-debits the number and reports it Fully PAID; the NSF balance is cleared and the account unlocks.
+    _simulate_redebit_paid(invoice_number)
+    cfs_account = CfsAccountModel.find_effective_by_payment_method(pay_account_id, PaymentMethod.PAD.value)
+    cfs_account.status = CfsAccountStatus.ACTIVE.value
+    cfs_account.save()
+
+    # The re-debit is returned too.
+    _create_padr_settlement(
+        client, cfs_account_number, "8888888888", invoice_number, 50, file_name="cas_settlement_day7.csv"
+    )
+
+    assert InvoiceModel.find_by_id(invoice_id).invoice_status_code == InvoiceStatus.SETTLEMENT_SCHEDULED.value
+    assert InvoiceModel.find_by_id(invoice_id).paid == 0
+    assert InvoiceReferenceModel.find_by_id(ref_id).status_code == InvoiceReferenceStatus.ACTIVE.value
+    cfs_account = CfsAccountModel.find_effective_by_payment_method(pay_account_id, PaymentMethod.PAD.value)
+    assert cfs_account.status == CfsAccountStatus.FREEZE.value
+    # No new fee and no second NSF row; the fee from the first return is owing again with the invoice,
+    # because CAS added it to this number and the re-debit collected both.
+    assert _count_nsf_fees(pay_account_id) == 1
+    assert NonSufficientFundsModel.query.filter_by(invoice_number=invoice_number).count() == 1
+    nsf = NonSufficientFundsService.find_all_non_sufficient_funds_invoices(account_id=auth_account_id)
+    assert nsf["total_amount_remaining"] == 80
+    assert mock_auth_event.call_count == 2
+
+
+@patch("pay_queue.services.payment_reconciliations.AuthEvent.publish_lock_account_event")
+def test_pad_return_after_redebit_on_frozen_account(mock_auth_event, session, app, client):
+    """Assert a repeat return of a re-debited number while still frozen reverts it without a new fee or lock."""
+    cfs_account_number = "1234"
+    pay_account = factory_create_pad_account(status=CfsAccountStatus.ACTIVE.value, account_number=cfs_account_number)
+    invoice_number = "5555555555"
+    invoice = factory_invoice(
+        payment_account=pay_account,
+        total=50,
+        payment_method_code=PaymentMethod.PAD.value,
+        status_code=InvoiceStatus.PAID.value,
+    )
+    factory_payment_line_item(invoice_id=invoice.id, filing_fees=50, total=50)
+    factory_invoice_reference(
+        invoice_id=invoice.id, invoice_number=invoice_number, status_code=InvoiceReferenceStatus.COMPLETED.value
+    )
+    invoice_id = invoice.id
+    pay_account_id = pay_account.id
+
+    _create_padr_settlement(
+        client, cfs_account_number, "9999999999", invoice_number, 50, file_name="cas_settlement_day6.csv"
+    )
+    _simulate_redebit_paid(invoice_number)
+    _create_padr_settlement(
+        client, cfs_account_number, "8888888888", invoice_number, 50, file_name="cas_settlement_day7.csv"
+    )
+
+    assert InvoiceModel.find_by_id(invoice_id).invoice_status_code == InvoiceStatus.SETTLEMENT_SCHEDULED.value
+    assert _count_nsf_fees(pay_account_id) == 1
+    assert NonSufficientFundsModel.query.filter_by(invoice_number=invoice_number).count() == 1
+    mock_auth_event.assert_called_once()
+
+
+@patch("pay_queue.services.payment_reconciliations.AuthEvent.publish_lock_account_event")
+def test_pad_duplicate_return_is_ignored(mock_auth_event, session, app, client):
+    """Assert the same return sent again, with nothing paid on the number since, changes nothing."""
+    cfs_account_number = "1234"
+    pay_account = factory_create_pad_account(status=CfsAccountStatus.ACTIVE.value, account_number=cfs_account_number)
+    invoice_number = "6666666666"
+    invoice = factory_invoice(
+        payment_account=pay_account,
+        total=50,
+        payment_method_code=PaymentMethod.PAD.value,
+        status_code=InvoiceStatus.PAID.value,
+    )
+    factory_payment_line_item(invoice_id=invoice.id, filing_fees=50, total=50)
+    factory_invoice_reference(
+        invoice_id=invoice.id, invoice_number=invoice_number, status_code=InvoiceReferenceStatus.COMPLETED.value
+    )
+    pay_account_id = pay_account.id
+
+    _create_padr_settlement(
+        client, cfs_account_number, "9999999999", invoice_number, 50, file_name="cas_settlement_day6.csv"
+    )
+    # Unlocked in between, so a wrongly processed duplicate would show as a second lock.
+    cfs_account = CfsAccountModel.find_effective_by_payment_method(pay_account_id, PaymentMethod.PAD.value)
+    cfs_account.status = CfsAccountStatus.ACTIVE.value
+    cfs_account.save()
+    _create_padr_settlement(
+        client, cfs_account_number, "9999999999", invoice_number, 50, file_name="cas_settlement_day7.csv"
+    )
+
+    assert _count_nsf_fees(pay_account_id) == 1
+    assert NonSufficientFundsModel.query.filter_by(invoice_number=invoice_number).count() == 1
+    cfs_account = CfsAccountModel.find_effective_by_payment_method(pay_account_id, PaymentMethod.PAD.value)
+    assert cfs_account.status == CfsAccountStatus.ACTIVE.value
+    mock_auth_event.assert_called_once()
 
 
 def test_pad_reconciliations_keeps_refunded_invoice_credited(session, app, client):
