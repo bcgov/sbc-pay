@@ -19,6 +19,8 @@ Test-Suite to ensure that the Routing slip Service is working as expected.
 
 from datetime import UTC, datetime
 
+import pytest
+
 from pay_api.models import CfsAccount as CfsAccountModel
 from pay_api.services.fas.routing_slip import RoutingSlip as RoutingSlip_service
 from pay_api.utils.constants import DT_SHORT_FORMAT
@@ -170,3 +172,67 @@ def test_create_routing_slip_usd_both_payments(session, staff_user_mock):
         rs.get("payment_account").get("id"), PaymentMethod.INTERNAL.value
     )
     assert cfs_account_model.status == CfsAccountStatus.PENDING.value
+
+
+@pytest.mark.parametrize(
+    "test_name, search_filter, updated_on, included",
+    [
+        # routing_slip_date=2025-01-05, created_on=2025-01-15, updated_on is set by parameter input (can be None)
+        (
+            "default_target_matches_routing_slip_date",
+            {"dateFilter": {"startDate": "2025-01-04", "endDate": "2025-01-06"}},
+            None,
+            True,
+        ),
+        (
+            "default_target_ignores_created_on",
+            {"dateFilter": {"startDate": "2025-01-14", "endDate": "2025-01-16"}},
+            None,
+            False,
+        ),
+        (
+            "target_created_on_matches_created_on",
+            {"dateFilter": {"startDate": "2025-01-14", "endDate": "2025-01-16", "target": "created_on"}},
+            None,
+            True,
+        ),
+        (
+            "target_created_on_ignores_routing_slip_date",
+            {"dateFilter": {"startDate": "2025-01-04", "endDate": "2025-01-06", "target": "created_on"}},
+            None,
+            False,
+        ),
+        (
+            "last_updated_matches_updated_on",
+            {"lastUpdatedDateFilter": {"startDate": "2025-01-24", "endDate": "2025-01-26"}},
+            datetime(2025, 1, 25, 20),
+            True,
+        ),
+        (
+            "last_updated_ignores_created_on",
+            {"lastUpdatedDateFilter": {"startDate": "2025-01-14", "endDate": "2025-01-16"}},
+            datetime(2025, 1, 25, 20),
+            False,
+        ),
+        (
+            "last_updated_excludes_never_updated",
+            {"lastUpdatedDateFilter": {"startDate": "2025-01-24", "endDate": "2025-01-26"}},
+            None,
+            False,
+        ),
+    ],
+)
+def test_generate_search_query_date_filters(session, test_name, search_filter, updated_on, included):
+    """Assert _generate_search_query filters on the right date column for each date filter."""
+    payment_account = factory_payment_account()
+    payment_account.save()
+    rs = factory_routing_slip(payment_account_id=payment_account.id, total=100, routing_slip_date=datetime(2025, 1, 5))
+    rs.created_on = datetime(2025, 1, 15, 20)
+    rs.updated_on = updated_on
+    rs.save()
+
+    routing_slips = RoutingSlip_service._generate_search_query(
+        RoutingSlipSearch(search_filter=search_filter, page=1, limit=10)
+    ).all()
+
+    assert [routing_slip.number for routing_slip in routing_slips] == ([rs.number] if included else [])
