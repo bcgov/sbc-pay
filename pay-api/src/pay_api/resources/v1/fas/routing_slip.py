@@ -21,7 +21,7 @@ from flask_cors import cross_origin
 
 from pay_api.exceptions import BusinessException, ServiceUnavailableException, error_to_response
 from pay_api.schemas import utils as schema_utils
-from pay_api.services.fas import CommentService, RoutingSlipService
+from pay_api.services.fas import CommentService, RoutingSlipHistoryService, RoutingSlipService
 from pay_api.utils.auth import jwt as _jwt
 from pay_api.utils.dataclasses import RoutingSlipSearch
 from pay_api.utils.endpoints_enums import EndpointEnum
@@ -188,6 +188,21 @@ def post_routing_slip_link():
 
     current_app.logger.debug(">post_routing_slip_link")
     return jsonify(response), status
+
+
+@bp.route("/<string:routing_slip_number>/history", methods=["GET", "OPTIONS"])
+@cross_origin(methods=["GET"])
+@_jwt.has_one_of_roles([Role.FAS_VIEW.value])
+def get_routing_slip_history(routing_slip_number: str):
+    """Get the history of a routing slip (status changes, transactions, comments), newest first."""
+    current_app.logger.info("<get_routing_slip_history")
+    try:
+        response = RoutingSlipHistoryService.find_by_routing_slip_number(routing_slip_number)
+    except (BusinessException, ServiceUnavailableException) as exception:
+        return exception.response()
+
+    current_app.logger.debug(">get_routing_slip_history")
+    return jsonify(response), HTTPStatus.OK
 
 
 @bp.route("/<string:routing_slip_number>/comments", methods=["GET", "OPTIONS"])

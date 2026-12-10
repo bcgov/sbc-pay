@@ -31,6 +31,7 @@ from pay_api.models import Invoice as InvoiceModel
 from pay_api.models import Payment as PaymentModel
 from pay_api.models import PaymentAccount as PaymentAccountModel
 from pay_api.models import RoutingSlip as RoutingSlipModel
+from pay_api.models import RoutingSlipHistory as RoutingSlipHistoryModel
 from pay_api.models import RoutingSlipSchema, db
 from pay_api.models.search.invoice_composite_model import (
     InvoiceCompositeModel,
@@ -52,6 +53,7 @@ from pay_api.utils.enums import (
     PaymentStatus,
     PaymentSystem,
     Role,
+    RoutingSlipHistoryEvent,
     RoutingSlipStatus,
 )
 from pay_api.utils.errors import Error
@@ -506,8 +508,21 @@ class RoutingSlip:
 
         # transfer the amount to parent.
         # we keep the total amount as such and transfer only the remaining amount.
-        parent_routing_slip.remaining_amount += routing_slip.remaining_amount
+        moved_amount = routing_slip.remaining_amount
+        parent_routing_slip.remaining_amount += moved_amount
         routing_slip.remaining_amount = 0
+        RoutingSlipHistoryModel.record(
+            routing_slip,
+            RoutingSlipHistoryEvent.LINKED,
+            amount=-moved_amount,
+            comment=f"Linked to routing slip {parent_routing_slip.number}",
+        )
+        RoutingSlipHistoryModel.record(
+            parent_routing_slip,
+            RoutingSlipHistoryEvent.LINKED,
+            amount=moved_amount,
+            comment=f"Routing slip {routing_slip.number} linked to this routing slip",
+        )
 
         routing_slip.commit()
         return cls.find_by_number(rs_number)

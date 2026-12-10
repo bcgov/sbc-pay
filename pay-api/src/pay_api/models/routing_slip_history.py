@@ -1,0 +1,219 @@
+# Copyright © 2026 Province of British Columbia
+#
+# Licensed under the Apache License, Version 2.0 (the 'License');
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an 'AS IS' BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Routing slip history: one row per key event on a routing slip (status changes, transactions, comments)."""
+
+from datetime import UTC, datetime
+from typing import Self
+
+from flask import current_app
+from sqlalchemy import ForeignKey, event, inspect
+from sqlalchemy.orm import Session, relationship
+
+from pay_api.utils.enums import RoutingSlipHistoryEvent, RoutingSlipStatus
+from pay_api.utils.user_context import user_context
+
+from .base_model import BaseModel
+from .db import db
+
+COMMENT_MAX_LENGTH = 4096
+
+
+class RoutingSlipHistory(BaseModel):
+    """History of a routing slip, shown on the routing slip details page."""
+
+    __tablename__ = "routing_slip_history"
+    # this mapper is used so that new and old versions of the service can be run simultaneously,
+    # making rolling upgrades easier
+    # This is used by SQLAlchemy to explicitly define which fields we're interested
+    # so it doesn't freak out and say it can't map the structure if other fields are present.
+    # This could occur from a failed deploy or during an upgrade.
+    # The other option is to tell SQLAlchemy to ignore differences, but that is ambiguous
+    # and can interfere with Alembic upgrades.
+    #
+    # NOTE: please keep mapper names in alpha-order, easier to track that way
+    #       Exception, id is always first, _fields first
+    __mapper_args__ = {
+        "include_properties": [
+            "id",
+            "amount",
+            "balance",
+            "comment",
+            "created_by",
+            "created_name",
+            "created_on",
+            "event_type",
+            "from_status",
+            "invoice_id",
+            "routing_slip_id",
+            "to_status",
+        ]
+    }
+
+    id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+    # Money moved by this event (negative when it reduces the balance); empty when nothing moved
+    amount = db.Column(db.Numeric(19, 2), nullable=True)
+    # Routing slip remaining amount right after this event
+    balance = db.Column(db.Numeric(19, 2), nullable=True)
+    comment = db.Column(db.String(COMMENT_MAX_LENGTH), nullable=True)
+    # Empty when the change was made by a job or the queue (no user)
+    created_by = db.Column(db.String(50), nullable=True)
+    created_name = db.Column(db.String(100), nullable=True)
+    created_on = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.now(tz=UTC))
+    event_type = db.Column(db.String(50), nullable=False)
+    # For STATUS_CHANGE these are routing slip statuses, for REFUND_STATUS_CHANGE cheque refund statuses
+    from_status = db.Column(db.String(50), nullable=True)
+    to_status = db.Column(db.String(50), nullable=True)
+    invoice_id = db.Column(db.Integer, ForeignKey("invoices.id"), nullable=True)
+    routing_slip_id = db.Column(db.Integer, ForeignKey("routing_slips.id"), nullable=False)
+
+    routing_slip = relationship("RoutingSlip", foreign_keys=[routing_slip_id], lazy="select")
+
+    __table_args__ = (db.Index("ix_routing_slip_history_rs_id_created_on", "routing_slip_id", "created_on"),)
+
+    @classmethod
+    def find_by_routing_slip_id(cls, routing_slip_id: int) -> list[Self]:
+        """Return the history of a routing slip, newest first."""
+        return cls.query.filter_by(routing_slip_id=routing_slip_id).order_by(cls.created_on.desc(), cls.id.desc()).all()
+
+    @classmethod
+    def record(cls, routing_slip, event_type: RoutingSlipHistoryEvent, **kwargs) -> Self:
+        """Add a history row for an event that the automatic tracking can't see (transactions, links, comments)."""
+        user_name, name = _current_user()
+        if kwargs.get("comment"):
+            kwargs["comment"] = kwargs["comment"][:COMMENT_MAX_LENGTH]
+        history = cls(
+            routing_slip=routing_slip,
+            event_type=event_type.value,
+            balance=routing_slip.remaining_amount,
+            created_by=user_name,
+            created_name=name,
+            **kwargs,
+        )
+        db.session.add(history)
+        return history
+
+
+@user_context
+def _user(**kwargs):
+    user = kwargs["user"]
+    return user.user_name, user.name
+
+
+def _current_user() -> tuple[str | None, str | None]:
+    """Return the user making the change, or (None, None) for jobs and the queue."""
+    try:
+        return _user()
+    except Exception:  # noqa: BLE001 - history must never stop the change itself
+        return None, None
+
+
+def _changed(state, attr: str):
+    """Return (old, new) when the attribute changed in this flush, else None."""
+    history = state.attrs[attr].history
+    if not history.has_changes():
+        return None
+    old = history.deleted[0] if history.deleted else None
+    new = history.added[0] if history.added else None
+    return None if old == new else (old, new)
+
+
+def _pending_money_event(session: Session, routing_slip) -> bool:
+    """Whether a transaction or link row for this slip is already in this flush, so its amount isn't counted twice."""
+    return any(
+        isinstance(obj, RoutingSlipHistory) and obj.routing_slip is routing_slip and obj.amount is not None
+        for obj in session.new
+    )
+
+
+def _track_routing_slip_history(session: Session, flush_context, instances):  # noqa: ARG001
+    """Write history rows for new routing slips, status and refund status changes, and balance changes.
+
+    Runs in every service that uses the pay-api models (pay-api, payment-jobs, pay-queue), so a change
+    is recorded wherever it happens, including jobs that only move the balance (e.g. the NSF fee).
+    Staff comments are recorded by the comment service, so system-written comments aren't duplicated.
+    """
+    # Imported here to avoid circular imports
+    from .routing_slip import RoutingSlip  # pylint: disable=import-outside-toplevel
+
+    try:
+        rows = []
+        for obj in list(session.new):
+            if isinstance(obj, RoutingSlip):
+                rows.append(
+                    {
+                        "routing_slip": obj,
+                        "event_type": RoutingSlipHistoryEvent.CREATED.value,
+                        "to_status": obj.status,
+                        "amount": obj.total,
+                        "balance": obj.remaining_amount,
+                    }
+                )
+
+        for obj in list(session.dirty):
+            if not isinstance(obj, RoutingSlip):
+                continue
+            state = inspect(obj)
+            status = _changed(state, "status")
+            refund_status = _changed(state, "refund_status")
+            row = {"routing_slip": obj, "balance": obj.remaining_amount}
+            if not status and not refund_status:
+                remaining = _changed(state, "remaining_amount")
+                if remaining and not _pending_money_event(session, obj):
+                    old, new = remaining
+                    rows.append(
+                        {
+                            **row,
+                            "event_type": RoutingSlipHistoryEvent.BALANCE_CHANGE.value,
+                            "amount": (new or 0) - (old or 0),
+                        }
+                    )
+                continue
+            if status:
+                row.update(
+                    event_type=RoutingSlipHistoryEvent.STATUS_CHANGE.value,
+                    from_status=status[0],
+                    to_status=status[1],
+                    amount=_status_change_amount(session, state, obj, status[1]),
+                )
+            else:
+                row.update(
+                    event_type=RoutingSlipHistoryEvent.REFUND_STATUS_CHANGE.value,
+                    from_status=refund_status[0],
+                    to_status=refund_status[1],
+                )
+            rows.append(row)
+
+        if rows:
+            user_name, name = _current_user()
+            for row in rows:
+                session.add(RoutingSlipHistory(created_by=user_name, created_name=name, **row))
+    except Exception as e:  # noqa: BLE001 - history must never stop the change itself
+        current_app.logger.error(f"Could not record routing slip history: {e}", exc_info=True)
+
+
+def _status_change_amount(session: Session, state, routing_slip, new_status):
+    """Amount shown for a status change: the balance moved by it, or the amount asked for in a refund request."""
+    if new_status == RoutingSlipStatus.REFUND_REQUESTED.value:
+        return -routing_slip.remaining_amount if routing_slip.remaining_amount else None
+    remaining = _changed(state, "remaining_amount")
+    if not remaining or _pending_money_event(session, routing_slip):
+        return None
+    old, new = remaining
+    return (new or 0) - (old or 0)
+
+
+def register_routing_slip_history(session) -> None:
+    """Start tracking routing slip history on this session."""
+    if not event.contains(session, "before_flush", _track_routing_slip_history):
+        event.listen(session, "before_flush", _track_routing_slip_history)

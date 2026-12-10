@@ -380,6 +380,19 @@ class ChequeRefundStatus(Enum):
     CHEQUE_UNDELIVERABLE = "CHEQUE_UNDELIVERABLE"
 
 
+class RoutingSlipHistoryEvent(Enum):
+    """Events recorded in a routing slip's history."""
+
+    CREATED = "CREATED"
+    STATUS_CHANGE = "STATUS_CHANGE"
+    REFUND_STATUS_CHANGE = "REFUND_STATUS_CHANGE"
+    TRANSACTION_ADDED = "TRANSACTION_ADDED"
+    TRANSACTION_REFUNDED = "TRANSACTION_REFUNDED"
+    LINKED = "LINKED"
+    BALANCE_CHANGE = "BALANCE_CHANGE"
+    COMMENT = "COMMENT"
+
+
 class RoutingSlipCustomStatus(Enum):
     """Routing slip  custom statuses."""
 

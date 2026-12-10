@@ -65,6 +65,7 @@ from .receipt import Receipt, ReceiptSchema
 from .refund import Refund
 from .refunds_partial import RefundPartialLine, RefundPartialSearch, RefundsPartial
 from .routing_slip import RoutingSlip, RoutingSlipSchema
+from .routing_slip_history import RoutingSlipHistory, register_routing_slip_history
 from .routing_slip_status_code import RoutingSlipStatusCode, RoutingSlipStatusCodeSchema
 from .search.invoice_composite_model import InvoiceCompositeModel
 from .statement import Statement, StatementDTO, StatementSchema
@@ -78,3 +79,4 @@ from .comment import Comment, CommentSchema  # isort: skip - This has to be at t
 
 
 event.listen(Engine, "before_cursor_execute", DBTracing.query_tracing)
+register_routing_slip_history(db.session)
