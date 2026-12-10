@@ -72,7 +72,7 @@ def test_create_routing_slips(session, client, jwt, payload):
 
 def test_create_routing_slips_search(session, client, jwt, app):
     """Assert that the search works."""
-    claims = get_claims(roles=[Role.FAS_CREATE.value, Role.FAS_SEARCH.value])
+    claims = get_claims(roles=[Role.FAS_CREATE.value, Role.FAS_SEARCH.value, Role.FAS_EDIT.value])
     token = jwt.create_jwt(claims, token_header)
     headers = {"Authorization": f"Bearer {token}", "content-type": "application/json"}
     payload = get_routing_slip_request(number="206380800")
@@ -92,6 +92,7 @@ def test_create_routing_slips_search(session, client, jwt, app):
     items = rv.json.get("items")
     assert len(items) == 1
     assert items[0].get("number") == rs_number
+    assert items[0].get("updatedOn") is None
 
     # search with partial routing slip number works
 
@@ -166,6 +167,32 @@ def test_create_routing_slips_search(session, client, jwt, app):
 
     items = rv.json.get("items")
     assert len(items) == 0
+
+    # search returns updatedOn once the routing slip is updated
+    rv = client.patch(
+        f"/api/v1/fas/routing-slips/{rs_number}?action={PatchActions.UPDATE_STATUS.value}",
+        data=json.dumps({"status": RoutingSlipStatus.NSF.value}),
+        headers=headers,
+    )
+    assert rv.status_code == 200
+
+    rv = client.post(
+        "/api/v1/fas/routing-slips/queries",
+        data=json.dumps({"routingSlipNumber": rs_number}),
+        headers=headers,
+    )
+
+    items = rv.json.get("items")
+    assert len(items) == 1
+    assert items[0].get("updatedOn")
+
+    # target is not allowed on lastUpdatedDateFilter
+    rv = client.post(
+        "/api/v1/fas/routing-slips/queries",
+        data=json.dumps({"lastUpdatedDateFilter": {**valid_date_filter, "target": "created_on"}}),
+        headers=headers,
+    )
+    assert rv.status_code == 400
 
 
 def test_link_routing_slip_parent_is_a_child(session, client, jwt):
