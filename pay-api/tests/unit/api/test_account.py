@@ -1224,46 +1224,76 @@ def test_account_delete(session, client, jwt, app):
     assert rv.status_code == 204
 
 
+def _sandbox_pad_payload_without_bank():
+    payload = get_basic_account_payload(payment_method=PaymentMethod.PAD.value)
+    payload["accountId"] = 4321
+    return payload
+
+
 @pytest.mark.parametrize(
-    "test_name, pay_load, is_cfs_account_expected, expected_response_status, roles",
+    "test_name, pay_load, expected_payment_method, is_pad",
     [
-        (
-            "good-unlinked-pad",
-            get_unlinked_pad_account_payload(),
-            True,
-            201,
-            [Role.SYSTEM.value],
-        ),
-        (
-            "good-credit-card",
-            get_premium_account_payload(),
-            False,
-            201,
-            [Role.SYSTEM.value],
-        ),
+        ("pad-with-bank", get_unlinked_pad_account_payload(), PaymentMethod.PAD.value, True),
+        ("pad-without-bank", _sandbox_pad_payload_without_bank(), PaymentMethod.PAD.value, True),
+        ("direct-pay-not-flipped", get_basic_account_payload(), PaymentMethod.DIRECT_PAY.value, False),
+        ("drawdown", get_premium_account_payload(), PaymentMethod.DRAWDOWN.value, False),
     ],
 )
-def test_create_sandbox_accounts(
-    session,
-    client,
-    jwt,
-    app,
-    test_name,
-    pay_load,
-    is_cfs_account_expected,
-    expected_response_status,
-    roles,
-):
-    """Assert that the payment records are created with 202."""
+def test_create_sandbox_accounts(session, client, jwt, app, test_name, pay_load, expected_payment_method, is_pad):
+    """Assert sandbox keeps the requested payment method and activates PAD immediately, bank details optional."""
+    original_env = app.config.get("ENVIRONMENT_NAME")
     app.config["ENVIRONMENT_NAME"] = "sandbox"
-    token = jwt.create_jwt(get_claims(roles=roles), token_header)
-    headers = {"Authorization": f"Bearer {token}", "content-type": "application/json"}
-    rv = client.post("/api/v1/accounts", data=json.dumps(pay_load), headers=headers)
+    try:
+        token = jwt.create_jwt(get_claims(roles=[Role.SYSTEM.value]), token_header)
+        headers = {"Authorization": f"Bearer {token}", "content-type": "application/json"}
+        rv = client.post("/api/v1/accounts", data=json.dumps(pay_load), headers=headers)
+    finally:
+        app.config["ENVIRONMENT_NAME"] = original_env
 
-    app.config["ENVIRONMENT_NAME"] = "local"
-    assert rv.status_code == expected_response_status
-    if is_cfs_account_expected:
+    assert rv.status_code == 201
+    assert rv.json.get("paymentMethod") == expected_payment_method
+    if is_pad:
         assert rv.json["cfsAccount"]["status"] == CfsAccountStatus.ACTIVE.value
+
+
+def test_update_sandbox_pad_account(session, client, jwt, app):
+    """Assert sandbox PUT: PAD without bank details, copied PENDING_PAD_ACTIVATION, and bank change."""
+    original_env = app.config.get("ENVIRONMENT_NAME")
+    app.config["ENVIRONMENT_NAME"] = "sandbox"
+    try:
+        token = jwt.create_jwt(get_claims(roles=[Role.SYSTEM.value]), token_header)
+        headers = {"Authorization": f"Bearer {token}", "content-type": "application/json"}
+        payload = get_basic_account_payload()
+        payload["accountId"] = 4322
+        rv = client.post("/api/v1/accounts", data=json.dumps(payload), headers=headers)
+        assert rv.json.get("paymentMethod") == PaymentMethod.DIRECT_PAY.value
+        payment_account_id = rv.json.get("id")
+
+        # Switch to PAD without bank details: active immediately.
+        payload["paymentInfo"]["methodOfPayment"] = PaymentMethod.PAD.value
+        rv = client.put("/api/v1/accounts/4322", data=json.dumps(payload), headers=headers)
+        assert rv.json.get("paymentMethod") == PaymentMethod.PAD.value
+        assert rv.json["cfsAccount"]["status"] == CfsAccountStatus.ACTIVE.value
+
+        # Prod copy taken during the 3-day wait gets activated on PUT.
+        cfs_account = CfsAccountModel.find_effective_by_payment_method(payment_account_id, PaymentMethod.PAD.value)
+        cfs_account.status = CfsAccountStatus.PENDING_PAD_ACTIVATION.value
+        cfs_account.save()
+        rv = client.put("/api/v1/accounts/4322", data=json.dumps(payload), headers=headers)
+        assert rv.json["cfsAccount"]["status"] == CfsAccountStatus.ACTIVE.value
+
+        # Bank change leaves exactly one effective PAD record.
+        payload["paymentInfo"].update(
+            {"bankInstitutionNumber": "002", "bankTransitNumber": "11111", "bankAccountNumber": "9999999999"}
+        )
+        client.put("/api/v1/accounts/4322", data=json.dumps(payload), headers=headers)
+    finally:
+        app.config["ENVIRONMENT_NAME"] = original_env
+
+    effective = CfsAccountModel.find_effective_by_payment_method(payment_account_id, PaymentMethod.PAD.value)
+    assert effective.id != cfs_account.id
+    assert effective.status == CfsAccountStatus.ACTIVE.value
+    assert effective.bank_number == "002"
 
 
 def test_search_eft_accounts(session, client, jwt, app, admin_users_mock):
