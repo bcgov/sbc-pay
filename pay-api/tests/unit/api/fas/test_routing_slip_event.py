@@ -18,6 +18,8 @@ import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+import pytest
+
 from pay_api.models import Comment as CommentModel
 from pay_api.models import RoutingSlip as RoutingSlipModel
 from pay_api.models import RoutingSlipEvent as RoutingSlipEventModel
@@ -127,7 +129,7 @@ def test_events_records_refund_status_change(session, client, jwt):
 
 
 def test_events_records_refund_request(session, client, jwt):
-    """Requesting a refund is a status change showing the amount to be refunded."""
+    """Requesting a refund is a status change; no money moves yet, the balance shows the amount."""
     headers = _headers(jwt)
     routing_slip = _create_routing_slip(client, headers)
     rs_number = routing_slip["number"]
@@ -142,7 +144,8 @@ def test_events_records_refund_request(session, client, jwt):
     latest = _events(client, headers, rs_number)[0]
     assert latest["eventType"] == RoutingSlipEventType.STATUS_CHANGE.value
     assert latest["toStatus"] == RoutingSlipStatus.REFUND_REQUESTED.value
-    assert float(latest["amount"]) == -float(routing_slip["remainingAmount"])
+    assert latest["amount"] is None
+    assert float(latest["balance"]) == float(routing_slip["remainingAmount"])
 
 
 def test_events_records_comment(session, client, jwt):
@@ -217,8 +220,8 @@ def test_events_records_balance_change(session, client, jwt):
     assert latest.balance == old_balance - 30
 
 
-def test_events_skips_system_comments(session, client, jwt):
-    """Comments written by the system (not through the comments endpoint) don't add an event."""
+def test_events_comment_model_alone_not_recorded(session, client, jwt):
+    """Comments are recorded where they are written; saving a Comment model on its own adds no event."""
     headers = _headers(jwt)
     rs_number = _create_routing_slip(client, headers)["number"]
 
@@ -226,6 +229,65 @@ def test_events_skips_system_comments(session, client, jwt):
 
     routing_slip = RoutingSlipModel.find_by_number(rs_number)
     assert len(RoutingSlipEventModel.find_by_routing_slip_id(routing_slip.id)) == 1
+
+
+@pytest.mark.parametrize(
+    "status, event_type",
+    [
+        (RoutingSlipStatus.REFUND_AUTHORIZED.value, RoutingSlipEventType.REFUND_PROCESSED),
+        (RoutingSlipStatus.WRITE_OFF_AUTHORIZED.value, RoutingSlipEventType.WRITE_OFF_PROCESSED),
+        (RoutingSlipStatus.VOID.value, RoutingSlipEventType.VOID_PROCESSED),
+        (RoutingSlipStatus.ACTIVE.value, RoutingSlipEventType.BALANCE_CHANGE),
+    ],
+)
+def test_events_job_zeroes_balance(session, client, jwt, status, event_type):
+    """When a job zeroes the balance after a refund, write-off or void, the event says why, and counts it once."""
+    headers = _headers(jwt)
+    rs_number = _create_routing_slip(client, headers)["number"]
+    routing_slip = RoutingSlipModel.find_by_number(rs_number)
+    old_balance = routing_slip.remaining_amount
+    if routing_slip.status != status:
+        routing_slip.status = status
+        routing_slip.save()
+
+    routing_slip.remaining_amount = 0
+    routing_slip.save()
+
+    events = RoutingSlipEventModel.find_by_routing_slip_id(routing_slip.id)
+    assert events[0].event_type == event_type.value
+    assert events[0].amount == -old_balance
+    assert events[0].balance == 0
+    assert (
+        sum(e.amount for e in events if e.event_type != RoutingSlipEventType.CREATED.value and e.amount) == -old_balance
+    )
+
+
+def test_events_correction_comment_recorded(session, client, jwt):
+    """The comment written by a correction is recorded as an event too."""
+    headers = _headers(jwt)
+    routing_slip = _create_routing_slip(client, headers, number="438607657")
+    payment_id = routing_slip["payments"][0]["id"]
+    token = jwt.create_jwt(
+        get_claims(roles=[Role.FAS_VIEW.value, Role.FAS_EDIT.value, Role.FAS_CORRECTION.value]), token_header
+    )
+    correction_headers = {"Authorization": f"Bearer {token}", "content-type": "application/json"}
+
+    rv = client.patch(
+        f"/api/v1/fas/routing-slips/{routing_slip['number']}?action={PatchActions.UPDATE_STATUS.value}",
+        data=json.dumps(
+            {
+                "status": RoutingSlipStatus.CORRECTION.value,
+                "payments": [{"id": payment_id, "paidAmount": 50, "paidUsdAmount": 50, "chequeReceiptNumber": "911"}],
+            }
+        ),
+        headers=correction_headers,
+    )
+    assert rv.status_code == 200
+
+    items = _events(client, headers, routing_slip["number"])
+    comments = [item for item in items if item["eventType"] == RoutingSlipEventType.COMMENT.value]
+    assert len(comments) == 1
+    assert comments[0]["comment"]
 
 
 def test_events_comment_truncated(session, client, jwt):

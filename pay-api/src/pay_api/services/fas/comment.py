@@ -56,7 +56,7 @@ class Comment:
             raise BusinessException(Error.FAS_INVALID_ROUTING_SLIP_NUMBER)
 
         comment = CommentModel(comment=comment_value, routing_slip_number=rs_number).flush()
-        # Only staff comments are recorded as events; system comments are already covered by the status change rows.
+        # Comments are recorded as events where they are written, so the history shows them without reading /comments.
         RoutingSlipEventModel.record(routing_slip, RoutingSlipEventType.COMMENT, comment=comment_value)
         comment.commit()
         current_app.logger.debug(">Comment.create.service")

@@ -389,7 +389,11 @@ class RoutingSlipEventType(Enum):
     TRANSACTION_ADDED = "TRANSACTION_ADDED"
     TRANSACTION_REFUNDED = "TRANSACTION_REFUNDED"
     LINKED = "LINKED"
+    # A job moved the balance without a status change. The specific types say why when it's known.
     BALANCE_CHANGE = "BALANCE_CHANGE"
+    REFUND_PROCESSED = "REFUND_PROCESSED"
+    WRITE_OFF_PROCESSED = "WRITE_OFF_PROCESSED"
+    VOID_PROCESSED = "VOID_PROCESSED"
     COMMENT = "COMMENT"
 
 

@@ -88,7 +88,11 @@ class RoutingSlipEvent(BaseModel):
 
     @classmethod
     def record(cls, routing_slip, event_type: RoutingSlipEventType, **kwargs) -> Self:
-        """Add an event row that the automatic tracking can't see (transactions, links, comments)."""
+        """Add an event row that the automatic tracking can't see (transactions, links, comments).
+
+        For a money event, change remaining_amount first and call this in the same flush (no commit or
+        autoflush in between). Otherwise the automatic tracking also records the balance change.
+        """
         user_name, name = _current_user()
         if kwargs.get("comment"):
             kwargs["comment"] = kwargs["comment"][:COMMENT_MAX_LENGTH]
@@ -128,6 +132,15 @@ def _changed(state, attr: str):
     return None if old == new else (old, new)
 
 
+# Statuses where a job zeroes the balance later without changing the status (payment-jobs routing_slip_task:
+# adjust_routing_slips for refund / write-off, process_void for void).
+_BALANCE_EVENT_BY_STATUS = {
+    RoutingSlipStatus.REFUND_AUTHORIZED.value: RoutingSlipEventType.REFUND_PROCESSED,
+    RoutingSlipStatus.WRITE_OFF_AUTHORIZED.value: RoutingSlipEventType.WRITE_OFF_PROCESSED,
+    RoutingSlipStatus.VOID.value: RoutingSlipEventType.VOID_PROCESSED,
+}
+
+
 def _pending_money_event(session: Session, routing_slip) -> bool:
     """Whether a transaction or link row for this slip is already in this flush, so its amount isn't counted twice."""
     return any(
@@ -141,7 +154,7 @@ def _track_routing_slip_events(session: Session, flush_context, instances):  # n
 
     Runs in every service that uses the pay-api models (pay-api, payment-jobs, pay-queue), so a change
     is recorded wherever it happens, including jobs that only move the balance (e.g. the NSF fee).
-    Staff comments are recorded by the comment service, so system-written comments aren't duplicated.
+    Comments are recorded where they are written (comment service, routing slip correction).
     """
     # Imported here to avoid circular imports
     from .routing_slip import RoutingSlip  # pylint: disable=import-outside-toplevel
@@ -174,7 +187,9 @@ def _track_routing_slip_events(session: Session, flush_context, instances):  # n
                     rows.append(
                         {
                             **row,
-                            "event_type": RoutingSlipEventType.BALANCE_CHANGE.value,
+                            "event_type": _BALANCE_EVENT_BY_STATUS.get(
+                                obj.status, RoutingSlipEventType.BALANCE_CHANGE
+                            ).value,
                             "amount": (new or 0) - (old or 0),
                         }
                     )
@@ -184,7 +199,7 @@ def _track_routing_slip_events(session: Session, flush_context, instances):  # n
                     event_type=RoutingSlipEventType.STATUS_CHANGE.value,
                     from_status=status[0],
                     to_status=status[1],
-                    amount=_status_change_amount(session, state, obj, status[1]),
+                    amount=_status_change_amount(session, state, obj),
                 )
             else:
                 row.update(
@@ -202,10 +217,12 @@ def _track_routing_slip_events(session: Session, flush_context, instances):  # n
         current_app.logger.error(f"Could not record routing slip event: {e}", exc_info=True)
 
 
-def _status_change_amount(session: Session, state, routing_slip, new_status):
-    """Amount shown for a status change: the balance moved by it, or the amount asked for in a refund request."""
-    if new_status == RoutingSlipStatus.REFUND_REQUESTED.value:
-        return -routing_slip.remaining_amount if routing_slip.remaining_amount else None
+def _status_change_amount(session: Session, state, routing_slip):
+    """Amount shown for a status change: only the money it actually moved.
+
+    A refund or write-off request moves nothing yet (the balance column still shows the amount); the money
+    moves when the job adjusts the balance, recorded as REFUND_PROCESSED / WRITE_OFF_PROCESSED.
+    """
     remaining = _changed(state, "remaining_amount")
     if not remaining or _pending_money_event(session, routing_slip):
         return None

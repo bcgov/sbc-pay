@@ -2361,7 +2361,7 @@ invoke = ["invoke (>=2.0)"]
 
 [[package]]
 name = "pay-api"
-version = "2.2.2"
+version = "2.3.1"
 description = ""
 optional = false
 python-versions = "^3.12"
@@ -2445,9 +2445,9 @@ werkzeug = "^3.1.9"
 
 [package.source]
 type = "git"
-url = "https://github.com/bcgov/sbc-pay.git"
-reference = "main"
-resolved_reference = "cdbd708ab26e121fdad546e3eb9a76501995aea7"
+url = "https://github.com/Jxio/sbc-pay.git"
+reference = "35778"
+resolved_reference = "c1da72d57febda589c7182a8b2dd8edb0e3dd0bb"
 subdirectory = "pay-api"
 
 [[package]]
@@ -3769,4 +3769,4 @@ propcache = ">=0.2.1"
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.12"
-content-hash = "f962468eb228cfd755f3e254974555f1a1b6894693aab9cf330970f51427f8d1"
+content-hash = "484bc11222fd4add0722443b2966ad9baeda5a941fda95d59201c6fae29fbb67"
