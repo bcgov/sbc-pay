@@ -15,4 +15,4 @@
 
 from .comment import Comment as CommentService
 from .routing_slip import RoutingSlip as RoutingSlipService
-from .routing_slip_history import RoutingSlipHistory as RoutingSlipHistoryService
+from .routing_slip_event import RoutingSlipEvent as RoutingSlipEventService

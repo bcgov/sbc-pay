@@ -24,7 +24,7 @@ from flask import current_app
 from pay_api.models import Invoice as InvoiceModel
 from pay_api.models import Payment as PaymentModel
 from pay_api.models import RoutingSlip as RoutingSlipModel
-from pay_api.models import RoutingSlipHistory as RoutingSlipHistoryModel
+from pay_api.models import RoutingSlipEvent as RoutingSlipEventModel
 from pay_api.models.refunds_partial import RefundPartialLine
 from pay_api.services.base_payment_system import PaymentSystemService
 from pay_api.services.invoice import Invoice
@@ -35,7 +35,7 @@ from pay_api.utils.enums import (
     PaymentMethod,
     PaymentStatus,
     PaymentSystem,
-    RoutingSlipHistoryEvent,
+    RoutingSlipEventType,
     RoutingSlipStatus,
 )
 from pay_api.utils.util import generate_transaction_number
@@ -73,8 +73,8 @@ class InternalPayService(PaymentSystemService, OAuthService):
             # creating invoice in cfs is done in job
             current_app.logger.info(f"FAS Routing slip found with remaining amount : {routing_slip.remaining_amount}")
             routing_slip.remaining_amount -= invoice.total
-            RoutingSlipHistoryModel.record(
-                routing_slip, RoutingSlipHistoryEvent.TRANSACTION_ADDED, amount=-invoice.total, invoice_id=invoice.id
+            RoutingSlipEventModel.record(
+                routing_slip, RoutingSlipEventType.TRANSACTION_ADDED, amount=-invoice.total, invoice_id=invoice.id
             )
             if routing_slip.status == RoutingSlipStatus.ACTIVE.value and routing_slip.remaining_amount == 0:
                 routing_slip.status = RoutingSlipStatus.COMPLETE.value
@@ -141,8 +141,8 @@ class InternalPayService(PaymentSystemService, OAuthService):
             payment.payment_status_code = PaymentStatus.REFUNDED.value
             payment.flush()
         routing_slip.remaining_amount += invoice.total
-        RoutingSlipHistoryModel.record(
-            routing_slip, RoutingSlipHistoryEvent.TRANSACTION_REFUNDED, amount=invoice.total, invoice_id=invoice.id
+        RoutingSlipEventModel.record(
+            routing_slip, RoutingSlipEventType.TRANSACTION_REFUNDED, amount=invoice.total, invoice_id=invoice.id
         )
         # Move routing slip back to active on refund.
         if routing_slip.status == RoutingSlipStatus.COMPLETE.value:

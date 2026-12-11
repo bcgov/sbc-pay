@@ -21,8 +21,8 @@ from pay_api.exceptions import BusinessException
 from pay_api.models import Comment as CommentModel
 from pay_api.models import CommentSchema
 from pay_api.models import RoutingSlip as RoutingSlipModel
-from pay_api.models import RoutingSlipHistory as RoutingSlipHistoryModel
-from pay_api.utils.enums import RoutingSlipHistoryEvent
+from pay_api.models import RoutingSlipEvent as RoutingSlipEventModel
+from pay_api.utils.enums import RoutingSlipEventType
 from pay_api.utils.errors import Error
 
 
@@ -56,8 +56,8 @@ class Comment:
             raise BusinessException(Error.FAS_INVALID_ROUTING_SLIP_NUMBER)
 
         comment = CommentModel(comment=comment_value, routing_slip_number=rs_number).flush()
-        # Only staff comments go into the history; system comments are already covered by the status change rows.
-        RoutingSlipHistoryModel.record(routing_slip, RoutingSlipHistoryEvent.COMMENT, comment=comment_value)
+        # Only staff comments are recorded as events; system comments are already covered by the status change rows.
+        RoutingSlipEventModel.record(routing_slip, RoutingSlipEventType.COMMENT, comment=comment_value)
         comment.commit()
         current_app.logger.debug(">Comment.create.service")
         return cls.asdict(comment)

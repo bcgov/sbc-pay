@@ -1,4 +1,4 @@
-"""35778-routing_slip_history
+"""35778-routing_slip_events
 
 Revision ID: a7d3e9c2b5f1
 Revises: f4c2a9d1b7e3
@@ -17,7 +17,7 @@ depends_on = None
 
 def upgrade():
     op.create_table(
-        'routing_slip_history',
+        'routing_slip_events',
         sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
         sa.Column('amount', sa.Numeric(19, 2), nullable=True),
         sa.Column('balance', sa.Numeric(19, 2), nullable=True),
@@ -35,12 +35,12 @@ def upgrade():
         sa.PrimaryKeyConstraint('id'),
     )
     op.create_index(
-        'ix_routing_slip_history_rs_id_created_on',
-        'routing_slip_history',
+        'ix_routing_slip_events_rs_id_created_on',
+        'routing_slip_events',
         ['routing_slip_id', 'created_on'],
     )
 
 
 def downgrade():
-    op.drop_index('ix_routing_slip_history_rs_id_created_on', table_name='routing_slip_history')
-    op.drop_table('routing_slip_history')
+    op.drop_index('ix_routing_slip_events_rs_id_created_on', table_name='routing_slip_events')
+    op.drop_table('routing_slip_events')
