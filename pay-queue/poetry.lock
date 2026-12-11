@@ -2550,7 +2550,7 @@ werkzeug = "^3.1.9"
 type = "git"
 url = "https://github.com/Jxio/sbc-pay.git"
 reference = "35778"
-resolved_reference = "c1da72d57febda589c7182a8b2dd8edb0e3dd0bb"
+resolved_reference = "b3ec58f21b6af0bfdc177e40c0d86e15abf10fe8"
 subdirectory = "pay-api"
 
 [[package]]
@@ -3099,7 +3099,7 @@ jaeger-client = "*"
 type = "git"
 url = "https://github.com/bcgov/sbc-common-components.git"
 reference = "master"
-resolved_reference = "da7c83ab2c85111e88d2f5493ee99e56c5aa4345"
+resolved_reference = "3227a034dcaa3d3f581ad0cc7d331a2cd61cbcf3"
 subdirectory = "python"
 
 [[package]]
