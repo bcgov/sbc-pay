@@ -2550,7 +2550,7 @@ werkzeug = "^3.1.9"
 type = "git"
 url = "https://github.com/Jxio/sbc-pay.git"
 reference = "35778"
-resolved_reference = "b3ec58f21b6af0bfdc177e40c0d86e15abf10fe8"
+resolved_reference = "14673a20bdc5206275b01200f4cf004205d47ce8"
 subdirectory = "pay-api"
 
 [[package]]
