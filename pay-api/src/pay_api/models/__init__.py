@@ -79,4 +79,4 @@ from .comment import Comment, CommentSchema  # isort: skip - This has to be at t
 
 
 event.listen(Engine, "before_cursor_execute", DBTracing.query_tracing)
-register_routing_slip_events(db.session)
+register_routing_slip_events()

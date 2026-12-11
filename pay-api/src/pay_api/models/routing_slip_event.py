@@ -230,7 +230,11 @@ def _status_change_amount(session: Session, state, routing_slip):
     return (new or 0) - (old or 0)
 
 
-def register_routing_slip_events(session) -> None:
-    """Start tracking routing slip events on this session."""
-    if not event.contains(session, "before_flush", _track_routing_slip_events):
-        event.listen(session, "before_flush", _track_routing_slip_events)
+def register_routing_slip_events() -> None:
+    """Start tracking routing slip events on every session.
+
+    Listens on the Session class, not on db.session, so it also covers sessions created later
+    (jobs, the queue, and the per-test sessions in conftest).
+    """
+    if not event.contains(Session, "before_flush", _track_routing_slip_events):
+        event.listen(Session, "before_flush", _track_routing_slip_events)
