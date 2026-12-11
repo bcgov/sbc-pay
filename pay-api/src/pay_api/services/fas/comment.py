@@ -21,6 +21,8 @@ from pay_api.exceptions import BusinessException
 from pay_api.models import Comment as CommentModel
 from pay_api.models import CommentSchema
 from pay_api.models import RoutingSlip as RoutingSlipModel
+from pay_api.models import RoutingSlipEvent as RoutingSlipEventModel
+from pay_api.utils.enums import RoutingSlipEventType
 from pay_api.utils.errors import Error
 
 
@@ -50,10 +52,12 @@ class Comment:
     def create(cls, comment_value: str, rs_number: str):
         """Create routing slip comment."""
         current_app.logger.debug("<Comment.create.service")
-        if RoutingSlipModel.find_by_number(number=rs_number) is None:
+        if (routing_slip := RoutingSlipModel.find_by_number(number=rs_number)) is None:
             raise BusinessException(Error.FAS_INVALID_ROUTING_SLIP_NUMBER)
 
         comment = CommentModel(comment=comment_value, routing_slip_number=rs_number).flush()
+        # Comments are recorded as events where they are written, so the history shows them without reading /comments.
+        RoutingSlipEventModel.record(routing_slip, RoutingSlipEventType.COMMENT, comment=comment_value)
         comment.commit()
         current_app.logger.debug(">Comment.create.service")
         return cls.asdict(comment)

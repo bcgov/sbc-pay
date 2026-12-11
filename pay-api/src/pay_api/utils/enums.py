@@ -380,6 +380,23 @@ class ChequeRefundStatus(Enum):
     CHEQUE_UNDELIVERABLE = "CHEQUE_UNDELIVERABLE"
 
 
+class RoutingSlipEventType(Enum):
+    """Types of routing slip events."""
+
+    CREATED = "CREATED"
+    STATUS_CHANGE = "STATUS_CHANGE"
+    REFUND_STATUS_CHANGE = "REFUND_STATUS_CHANGE"
+    TRANSACTION_ADDED = "TRANSACTION_ADDED"
+    TRANSACTION_REFUNDED = "TRANSACTION_REFUNDED"
+    LINKED = "LINKED"
+    # A job moved the balance without a status change. The specific types say why when it's known.
+    BALANCE_CHANGE = "BALANCE_CHANGE"
+    REFUND_PROCESSED = "REFUND_PROCESSED"
+    WRITE_OFF_PROCESSED = "WRITE_OFF_PROCESSED"
+    VOID_PROCESSED = "VOID_PROCESSED"
+    COMMENT = "COMMENT"
+
+
 class RoutingSlipCustomStatus(Enum):
     """Routing slip  custom statuses."""
 

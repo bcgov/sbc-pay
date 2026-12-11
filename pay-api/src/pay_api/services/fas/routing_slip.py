@@ -31,6 +31,7 @@ from pay_api.models import Invoice as InvoiceModel
 from pay_api.models import Payment as PaymentModel
 from pay_api.models import PaymentAccount as PaymentAccountModel
 from pay_api.models import RoutingSlip as RoutingSlipModel
+from pay_api.models import RoutingSlipEvent as RoutingSlipEventModel
 from pay_api.models import RoutingSlipSchema, db
 from pay_api.models.search.invoice_composite_model import (
     InvoiceCompositeModel,
@@ -52,6 +53,7 @@ from pay_api.utils.enums import (
     PaymentStatus,
     PaymentSystem,
     Role,
+    RoutingSlipEventType,
     RoutingSlipStatus,
 )
 from pay_api.utils.errors import Error
@@ -506,8 +508,21 @@ class RoutingSlip:
 
         # transfer the amount to parent.
         # we keep the total amount as such and transfer only the remaining amount.
-        parent_routing_slip.remaining_amount += routing_slip.remaining_amount
+        moved_amount = routing_slip.remaining_amount
+        parent_routing_slip.remaining_amount += moved_amount
         routing_slip.remaining_amount = 0
+        RoutingSlipEventModel.record(
+            routing_slip,
+            RoutingSlipEventType.LINKED,
+            amount=-moved_amount,
+            comment=f"Linked to routing slip {parent_routing_slip.number}",
+        )
+        RoutingSlipEventModel.record(
+            parent_routing_slip,
+            RoutingSlipEventType.LINKED,
+            amount=moved_amount,
+            comment=f"Routing slip {routing_slip.number} linked to this routing slip",
+        )
 
         routing_slip.commit()
         return cls.find_by_number(rs_number)
@@ -554,6 +569,7 @@ class RoutingSlip:
                 correction_total, comment = cls._calculate_correction_and_comment(rs_number, request_json)
                 routing_slip.total += correction_total
                 routing_slip.remaining_amount += correction_total
+                RoutingSlipEventModel.record(routing_slip, RoutingSlipEventType.COMMENT, comment=comment)
                 CommentModel(comment=comment, routing_slip_number=rs_number).flush()
                 # Set the routing slip status back to ACTIVE or COMPLETE, if it isn't created in CFS yet.
                 cfs_account = CfsAccountModel.find_effective_by_payment_method(

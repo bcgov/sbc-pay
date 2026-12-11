@@ -2464,7 +2464,7 @@ files = [
 
 [[package]]
 name = "pay-api"
-version = "2.2.2"
+version = "2.3.1"
 description = ""
 optional = false
 python-versions = "^3.12"
@@ -2548,9 +2548,9 @@ werkzeug = "^3.1.9"
 
 [package.source]
 type = "git"
-url = "https://github.com/bcgov/sbc-pay.git"
-reference = "main"
-resolved_reference = "cdbd708ab26e121fdad546e3eb9a76501995aea7"
+url = "https://github.com/Jxio/sbc-pay.git"
+reference = "35778"
+resolved_reference = "14673a20bdc5206275b01200f4cf004205d47ce8"
 subdirectory = "pay-api"
 
 [[package]]
@@ -3099,7 +3099,7 @@ jaeger-client = "*"
 type = "git"
 url = "https://github.com/bcgov/sbc-common-components.git"
 reference = "master"
-resolved_reference = "da7c83ab2c85111e88d2f5493ee99e56c5aa4345"
+resolved_reference = "3227a034dcaa3d3f581ad0cc7d331a2cd61cbcf3"
 subdirectory = "python"
 
 [[package]]
@@ -3803,4 +3803,4 @@ propcache = ">=0.2.1"
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.12"
-content-hash = "dc0bf9680c27c7f0aaa192a2595d935e9d2599656f6f0ac5ff51995543613d3e"
+content-hash = "9072d32dbcc3de126163cd5bf7429a7f94ff4cd951c242cf5ed2834ab17f492a"
