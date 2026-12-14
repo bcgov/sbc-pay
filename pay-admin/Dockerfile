@@ -7,6 +7,7 @@ ARG BUILD_DATE="missing"
 
 LABEL org.label-schema.vcs-ref=${VCS_REF} \
       org.label-schema.build-date=${BUILD_DATE} \
+      maintainer="BCROS <BCRegistries@gov.bc.ca>" \
       vendor="BCROS"
 
 ENV PYTHONFAULTHANDLER=1 \
@@ -58,6 +59,7 @@ ARG BUILD_DATE="missing"
 
 LABEL org.label-schema.vcs-ref=${VCS_REF} \
       org.label-schema.build-date=${BUILD_DATE} \
+      maintainer="BCROS <BCRegistries@gov.bc.ca>" \
       vendor="BCROS"
 
 ENV PYTHONFAULTHANDLER=1 \
