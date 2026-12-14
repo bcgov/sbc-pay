@@ -116,9 +116,7 @@ class PaymentService:  # pylint: disable=too-few-public-methods
         if not CodeService.is_payment_method_valid_for_corp_type(corp_type, payment_method_code):
             raise BusinessException(Error.INVALID_PAYMENT_METHOD)
         user: UserContext = kwargs["user"]
-        if user.is_api_user() and (
-            not current_app.config.get("ENVIRONMENT_NAME") == "sandbox" and not user.is_system()
-        ):
+        if user.is_api_user() and not user.is_system():
             if payment_method_code in PaymentMethod.ActionRequired:
                 raise BusinessException(Error.INVALID_PAYMENT_METHOD_API_USER)
 
