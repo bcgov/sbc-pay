@@ -77,8 +77,8 @@
         },
         "examples":[
            {
-              "startDate":"01/01/2020",
-              "endDate":"04/30/2020"
+              "startDate":"2020-01-01",
+              "endDate":"2020-04-30"
            }
         ],
         "required":[
@@ -88,20 +88,20 @@
               "$id":"#/properties/dateFilter/properties/startDate",
               "type":"string",
               "title":"start date",
-              "description":"Start date in MM/DD/YYYY format.",
+              "description":"Start date in YYYY-MM-DD format.",
               "default":"",
               "examples":[
-                 "01/01/2020"
+                 "2020-01-01"
               ]
            },
            "endDate":{
               "$id":"#/properties/dateFilter/properties/endDate",
               "type":"string",
               "title":"End Date",
-              "description":"End Date in MM/DD/YYYY format.",
+              "description":"End Date in YYYY-MM-DD format.",
               "default":"",
               "examples":[
-                 "04/30/2020"
+                 "2020-04-30"
               ]
            },
            "target":{
@@ -112,6 +112,46 @@
               "enum": ["routing_slip_date", "created_on"],
               "examples":[
                  "routing_slip_date", "created_on"
+              ]
+           }
+        }
+     },
+     "lastUpdatedDateFilter":{
+        "$id":"#/properties/lastUpdatedDateFilter",
+        "type":"object",
+        "title":"Last Updated Date Filter",
+        "description":"Filters on the routing slip updated_on date.",
+        "default":{
+
+        },
+        "examples":[
+           {
+              "startDate":"2020-01-01",
+              "endDate":"2020-04-30"
+           }
+        ],
+        "required":[
+        ],
+        "additionalProperties": false,
+        "properties":{
+           "startDate":{
+              "$id":"#/properties/lastUpdatedDateFilter/properties/startDate",
+              "type":"string",
+              "title":"start date",
+              "description":"Start date in YYYY-MM-DD format.",
+              "default":"",
+              "examples":[
+                 "2020-01-01"
+              ]
+           },
+           "endDate":{
+              "$id":"#/properties/lastUpdatedDateFilter/properties/endDate",
+              "type":"string",
+              "title":"End Date",
+              "description":"End Date in YYYY-MM-DD format.",
+              "default":"",
+              "examples":[
+                 "2020-04-30"
               ]
            }
         }

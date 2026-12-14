@@ -90,6 +90,7 @@ class RoutingSlip:
                     RoutingSlipModel.routing_slip_date,
                     RoutingSlipModel.remaining_amount,
                     RoutingSlipModel.total,
+                    RoutingSlipModel.updated_on,
                 ),
                 contains_eager(RoutingSlipModel.payments).load_only(
                     PaymentModel.cheque_receipt_number,
@@ -127,7 +128,11 @@ class RoutingSlip:
         if remaining_amount := search_filter.get("remainingAmount", None):
             query = query.filter(RoutingSlipModel.remaining_amount == cast(remaining_amount.replace("$", ""), Numeric))
 
-        query = cls._add_date_filter(query, search_filter)
+        # If the dateFilter/target is provided then filter on that column, else filter on routing_slip_date
+        # the target is used for routing slip daily reports to retrieve the routing slips created on a day
+        date_target = get_str_by_path(search_filter, "dateFilter/target") or "routing_slip_date"
+        query = cls._add_date_filter(query, search_filter, "dateFilter", date_target)
+        query = cls._add_date_filter(query, search_filter, "lastUpdatedDateFilter", "updated_on")
 
         if initiator := search_filter.get("initiator", None):
             # pylint: disable=no-member
@@ -185,6 +190,7 @@ class RoutingSlip:
                     "payments.payment_method_code",
                     "payments.payment_status_code",
                     "payment_account.payment_method",
+                    "updated_on",
                 )
             ).dump(routing_slips, many=True),
         }
@@ -192,14 +198,14 @@ class RoutingSlip:
         return data
 
     @classmethod
-    def _add_date_filter(cls, query, search_filter):
+    def _add_date_filter(cls, query, search_filter, filter_key: str, target_column: str):
         # Find start and end dates for folio search
         created_from: datetime = None
         created_to: datetime = None
 
-        if end_date := get_str_by_path(search_filter, "dateFilter/endDate"):
+        if end_date := get_str_by_path(search_filter, f"{filter_key}/endDate"):
             created_to = datetime.strptime(end_date, DT_SHORT_FORMAT)
-        if start_date := get_str_by_path(search_filter, "dateFilter/startDate"):
+        if start_date := get_str_by_path(search_filter, f"{filter_key}/startDate"):
             created_from = datetime.strptime(start_date, DT_SHORT_FORMAT)
         # if passed in details
         if created_to and created_from:
@@ -210,11 +216,7 @@ class RoutingSlip:
             created_from = created_from.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(tz_local)
             created_to = created_to.replace(hour=23, minute=59, second=59, microsecond=999999).astimezone(tz_local)
 
-            # If the dateFilter/target is provided then filter on that column, else filter on routing_slip_date
-            target_date = getattr(
-                RoutingSlipModel,
-                get_str_by_path(search_filter, "dateFilter/target") or "routing_slip_date",
-            )
+            target_date = getattr(RoutingSlipModel, target_column)
 
             query = query.filter(
                 func.timezone(tz_name, func.timezone("UTC", target_date)).between(created_from, created_to)
