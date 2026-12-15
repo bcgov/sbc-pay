@@ -569,7 +569,10 @@ class RoutingSlip:
                 correction_total, comment = cls._calculate_correction_and_comment(rs_number, request_json)
                 routing_slip.total += correction_total
                 routing_slip.remaining_amount += correction_total
-                RoutingSlipEventModel.record(routing_slip, RoutingSlipEventType.COMMENT, comment=comment)
+                # Carry the amount here: the comment flush below would otherwise record it as a separate BALANCE_CHANGE.
+                RoutingSlipEventModel.record(
+                    routing_slip, RoutingSlipEventType.COMMENT, amount=correction_total, comment=comment
+                )
                 CommentModel(comment=comment, routing_slip_number=rs_number).flush()
                 # Set the routing slip status back to ACTIVE or COMPLETE, if it isn't created in CFS yet.
                 cfs_account = CfsAccountModel.find_effective_by_payment_method(

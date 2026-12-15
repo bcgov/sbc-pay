@@ -16,6 +16,7 @@
 
 import json
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
@@ -23,6 +24,7 @@ import pytest
 from pay_api.models import Comment as CommentModel
 from pay_api.models import RoutingSlip as RoutingSlipModel
 from pay_api.models import RoutingSlipEvent as RoutingSlipEventModel
+from pay_api.models import routing_slip_event as routing_slip_event_module
 from pay_api.services.fas.routing_slip_event import RoutingSlipEvent as RoutingSlipEventService
 from pay_api.utils.enums import (
     ChequeRefundStatus,
@@ -263,9 +265,10 @@ def test_events_job_zeroes_balance(session, client, jwt, status, event_type):
 
 
 def test_events_correction_comment_recorded(session, client, jwt):
-    """The comment written by a correction is recorded as an event too."""
+    """The comment written by a correction is recorded as an event, carrying the corrected amount."""
     headers = _headers(jwt)
     routing_slip = _create_routing_slip(client, headers, number="438607657")
+    total_before = Decimal(str(routing_slip["total"]))
     payment_id = routing_slip["payments"][0]["id"]
     token = jwt.create_jwt(
         get_claims(roles=[Role.FAS_VIEW.value, Role.FAS_EDIT.value, Role.FAS_CORRECTION.value]), token_header
@@ -288,6 +291,10 @@ def test_events_correction_comment_recorded(session, client, jwt):
     comments = [item for item in items if item["eventType"] == RoutingSlipEventType.COMMENT.value]
     assert len(comments) == 1
     assert comments[0]["comment"]
+    correction_total = RoutingSlipModel.find_by_number(routing_slip["number"]).total - total_before
+    assert correction_total != 0
+    assert Decimal(str(comments[0]["amount"])) == correction_total
+    assert not [item for item in items if item["eventType"] == RoutingSlipEventType.BALANCE_CHANGE.value]
 
 
 def test_events_comment_truncated(session, client, jwt):
@@ -299,6 +306,19 @@ def test_events_comment_truncated(session, client, jwt):
     routing_slip_event = RoutingSlipEventModel.record(routing_slip, RoutingSlipEventType.COMMENT, comment="x" * 5000)
 
     assert len(routing_slip_event.comment) == 4096
+
+
+def test_events_user_name_truncated(session, client, jwt, monkeypatch):
+    """A user name longer than its column is cut, so it can't fail the change it belongs to."""
+    headers = _headers(jwt)
+    rs_number = _create_routing_slip(client, headers)["number"]
+    routing_slip = RoutingSlipModel.find_by_number(rs_number)
+    monkeypatch.setattr(routing_slip_event_module, "_user", lambda: ("u" * 80, "n" * 150))
+
+    routing_slip_event = RoutingSlipEventModel.record(routing_slip, RoutingSlipEventType.COMMENT, comment="hi")
+
+    assert len(routing_slip_event.created_by) == 50
+    assert len(routing_slip_event.created_name) == 100
 
 
 def test_events_invalid_routing_slip(session, client, jwt):

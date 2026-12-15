@@ -27,6 +27,8 @@ from .base_model import BaseModel
 from .db import db
 
 COMMENT_MAX_LENGTH = 4096
+CREATED_BY_MAX_LENGTH = 50
+CREATED_NAME_MAX_LENGTH = 100
 
 
 class RoutingSlipEvent(BaseModel):
@@ -67,8 +69,8 @@ class RoutingSlipEvent(BaseModel):
     balance = db.Column(db.Numeric(19, 2), nullable=True)
     comment = db.Column(db.String(COMMENT_MAX_LENGTH), nullable=True)
     # Empty when the change was made by a job or the queue (no user)
-    created_by = db.Column(db.String(50), nullable=True)
-    created_name = db.Column(db.String(100), nullable=True)
+    created_by = db.Column(db.String(CREATED_BY_MAX_LENGTH), nullable=True)
+    created_name = db.Column(db.String(CREATED_NAME_MAX_LENGTH), nullable=True)
     created_on = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.now(tz=UTC))
     event_type = db.Column(db.String(50), nullable=False)
     # For STATUS_CHANGE these are routing slip statuses, for REFUND_STATUS_CHANGE cheque refund statuses
@@ -115,11 +117,18 @@ def _user(**kwargs):
 
 
 def _current_user() -> tuple[str | None, str | None]:
-    """Return the user making the change, or (None, None) for jobs and the queue."""
+    """Return the user making the change, or (None, None) for jobs and the queue.
+
+    Cut to the column lengths, so a long name can't fail the flush and the change with it.
+    """
     try:
-        return _user()
+        user_name, name = _user()
     except Exception:  # noqa: BLE001 - event tracking must never stop the change itself
         return None, None
+    return (
+        user_name[:CREATED_BY_MAX_LENGTH] if user_name else user_name,
+        name[:CREATED_NAME_MAX_LENGTH] if name else name,
+    )
 
 
 def _changed(state, attr: str):
