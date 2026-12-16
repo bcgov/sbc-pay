@@ -18,10 +18,12 @@ Test-Suite to ensure that the FeeSchedule Service is working as expected.
 """
 
 from decimal import Decimal
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
+from requests import Response
 from requests.exceptions import ConnectionError, ConnectTimeout, HTTPError
+from sbc_common_components.utils.enums import QueueMessageTypes
 
 from pay_api.exceptions import BusinessException, ServiceUnavailableException
 from pay_api.models import CfsAccount, FeeSchedule, Invoice, Payment, PaymentAccount
@@ -755,3 +757,213 @@ def test_switch_to_direct_pay_refuses_when_cas_has_no_amount_due(session):
     assert excinfo.value.code == Error.CFS_INVOICE_BALANCE_MISMATCH.code
     mock_reverse.assert_not_called()
     assert Invoice.find_by_id(invoice.id).payment_method_code == PaymentMethod.ONLINE_BANKING.value
+
+
+def test_accept_delete_marks_invoice_delete_accepted(session, public_user_mock):
+    """Assert accept_delete persists DELETE_ACCEPTED so the stale job can retry a failed delete."""
+    payment_account = factory_payment_account()
+    payment_account.save()
+    invoice = factory_invoice(payment_account=payment_account, payment_method_code=PaymentMethod.PAD.value)
+    invoice.save()
+
+    with (
+        patch("pay_api.services.payment_service.Thread"),
+        patch("pay_api.services.invoice.check_auth", return_value={"roles": [EDIT_ROLE]}),
+    ):
+        PaymentService.accept_delete(invoice.id)
+
+    assert Invoice.find_by_id(invoice.id).invoice_status_code == InvoiceStatus.DELETE_ACCEPTED.value
+
+
+def test_delete_ob_invoice_reverses_cas_when_fully_owing(session):
+    """Assert an OB invoice still fully owing in CAS is reversed and deleted."""
+    invoice = _ob_invoice_in_cas()
+
+    with (
+        patch("pay_api.services.payment_service.CFSService.get_invoice", return_value={"amount_due": 50}),
+        patch("pay_api.services.cfs_service.CFSService.reverse_invoice") as mock_reverse,
+    ):
+        PaymentService.delete_invoice(invoice.id)
+
+    mock_reverse.assert_called_once_with(f"REG{invoice.id}")
+    assert Invoice.find_by_id(invoice.id).invoice_status_code == InvoiceStatus.DELETED.value
+
+
+@pytest.mark.parametrize("cas_response", [{"amount_due": 0}, {"amount_due": 20}, {}])
+def test_delete_ob_invoice_refused_when_cas_not_fully_owing(session, cas_response):
+    """Assert an OB invoice with a receipt in CAS (or no amount_due) is not reversed or deleted."""
+    invoice = _ob_invoice_in_cas()
+
+    with (
+        patch("pay_api.services.payment_service.CFSService.get_invoice", return_value=cas_response),
+        patch("pay_api.services.cfs_service.CFSService.reverse_invoice") as mock_reverse,
+        pytest.raises(BusinessException) as excinfo,
+    ):
+        PaymentService.delete_invoice(invoice.id)
+
+    assert excinfo.value.code == Error.CFS_INVOICE_BALANCE_MISMATCH.code
+    mock_reverse.assert_not_called()
+    assert Invoice.find_by_id(invoice.id).invoice_status_code == InvoiceStatus.SETTLEMENT_SCHEDULED.value
+
+
+def test_delete_ob_invoice_without_cas_invoice_skips_balance_check(session):
+    """Assert an OB invoice never sent to CAS is deleted without calling CAS."""
+    account = factory_payment_account(payment_method_code=PaymentMethod.ONLINE_BANKING.value)
+    account.save()
+    invoice = factory_invoice(payment_account=account, payment_method_code=PaymentMethod.ONLINE_BANKING.value)
+    invoice.save()
+
+    with (
+        patch("pay_api.services.payment_service.CFSService.get_invoice") as mock_get,
+        patch("pay_api.services.cfs_service.CFSService.reverse_invoice") as mock_reverse,
+    ):
+        PaymentService.delete_invoice(invoice.id)
+
+    mock_get.assert_not_called()
+    mock_reverse.assert_not_called()
+    assert Invoice.find_by_id(invoice.id).invoice_status_code == InvoiceStatus.DELETED.value
+
+
+def test_delete_partially_paid_invoice_refused(session):
+    """Assert a partially paid invoice can't be deleted."""
+    invoice = _ob_invoice_in_cas()
+    invoice.invoice_status_code = InvoiceStatus.PARTIAL.value
+    invoice.paid = 20
+    invoice.save()
+
+    with (
+        patch("pay_api.services.cfs_service.CFSService.reverse_invoice") as mock_reverse,
+        pytest.raises(BusinessException) as excinfo,
+    ):
+        PaymentService.delete_invoice(invoice.id)
+
+    assert excinfo.value.code == Error.COMPLETED_PAYMENT.code
+    mock_reverse.assert_not_called()
+
+
+PUBLISH = "pay_api.services.payment_service.gcp_queue_publisher.publish_to_queue"
+
+
+def test_delete_invoice_publishes_deleted_event(session):
+    """Assert a delete publishes a PAYMENT event with statusCode DELETED."""
+    invoice = _ob_invoice_in_cas()
+
+    with (
+        patch("pay_api.services.payment_service.CFSService.get_invoice", return_value={"amount_due": 50}),
+        patch("pay_api.services.cfs_service.CFSService.reverse_invoice"),
+        patch(PUBLISH) as mock_publish,
+    ):
+        PaymentService.delete_invoice(invoice.id)
+
+    message = mock_publish.call_args.args[0]
+    assert message.message_type == QueueMessageTypes.PAYMENT.value
+    assert message.payload["id"] == invoice.id
+    assert message.payload["statusCode"] == InvoiceStatus.DELETED.value
+    assert message.attributes["statusCode"] == InvoiceStatus.DELETED.value
+    assert message.corp_type == invoice.corp_type_code
+
+
+def test_refused_delete_does_not_publish(session):
+    """Assert nothing is published when the delete is refused."""
+    invoice = _ob_invoice_in_cas()
+
+    with (
+        patch("pay_api.services.payment_service.CFSService.get_invoice", return_value={"amount_due": 0}),
+        patch(PUBLISH) as mock_publish,
+        pytest.raises(BusinessException),
+    ):
+        PaymentService.delete_invoice(invoice.id)
+
+    mock_publish.assert_not_called()
+
+
+@pytest.mark.parametrize("corp_type_code", ["CSO", "RPT", "VS"])
+def test_delete_invoice_no_event_for_excluded_corp_types(session, corp_type_code):
+    """Assert CSO / RPT / VS deletes are not published, same as release_payment_or_reversal."""
+    payment_account = factory_payment_account()
+    payment_account.save()
+    invoice = factory_invoice(payment_account, corp_type_code=corp_type_code, payment_method_code="DRAWDOWN")
+    invoice.save()
+
+    with patch(PUBLISH) as mock_publish:
+        PaymentService.delete_invoice(invoice.id)
+
+    assert Invoice.find_by_id(invoice.id).invoice_status_code == InvoiceStatus.DELETED.value
+    mock_publish.assert_not_called()
+
+
+def test_delete_invoice_publish_failure_keeps_delete(session):
+    """Assert a publish error doesn't undo the delete."""
+    payment_account = factory_payment_account()
+    payment_account.save()
+    invoice = factory_invoice(payment_account, payment_method_code="DRAWDOWN")
+    invoice.save()
+
+    with patch(PUBLISH, side_effect=Exception("pubsub down")):
+        PaymentService.delete_invoice(invoice.id)
+
+    assert Invoice.find_by_id(invoice.id).invoice_status_code == InvoiceStatus.DELETED.value
+
+
+QUERY_ORDER_STATUS = "pay_api.services.payment_service.DirectSaleService.query_order_status"
+
+
+def _direct_pay_invoice():
+    payment_account = factory_payment_account()
+    payment_account.save()
+    invoice = factory_invoice(payment_account, payment_method_code=PaymentMethod.DIRECT_PAY.value)
+    invoice.save()
+    factory_invoice_reference(invoice.id).save()
+    return invoice
+
+
+def _http_error(status_code):
+    response = Response()
+    response.status_code = status_code
+    return HTTPError(f"{status_code} Error", response=response)
+
+
+def test_delete_direct_pay_invoice_not_found_at_paybc(session):
+    """Assert a DIRECT_PAY invoice PAYBC has no order for (404) can be deleted."""
+    invoice = _direct_pay_invoice()
+
+    with patch(QUERY_ORDER_STATUS, side_effect=_http_error(404)):
+        PaymentService.delete_invoice(invoice.id)
+
+    assert Invoice.find_by_id(invoice.id).invoice_status_code == InvoiceStatus.DELETED.value
+
+
+@pytest.mark.parametrize("status_code", [400, 500, 502])
+def test_delete_direct_pay_invoice_paybc_error_blocks_delete(session, status_code):
+    """Assert any PAYBC error other than 404 still blocks the delete."""
+    invoice = _direct_pay_invoice()
+
+    with patch(QUERY_ORDER_STATUS, side_effect=_http_error(status_code)), pytest.raises(BusinessException) as excinfo:
+        PaymentService.delete_invoice(invoice.id)
+
+    assert excinfo.value.code == Error.SERVICE_UNAVAILABLE.code
+    assert Invoice.find_by_id(invoice.id).invoice_status_code == InvoiceStatus.CREATED.value
+
+
+def test_delete_direct_pay_invoice_paid_without_transaction_blocks_delete(session):
+    """Assert an invoice PAYBC shows as paid is not deleted even with no transaction to sync."""
+    invoice = _direct_pay_invoice()
+
+    with (
+        patch(QUERY_ORDER_STATUS, return_value=MagicMock(paymentstatus="PAID")),
+        pytest.raises(BusinessException) as excinfo,
+    ):
+        PaymentService.delete_invoice(invoice.id)
+
+    assert excinfo.value.code == Error.COMPLETED_PAYMENT.code
+    assert Invoice.find_by_id(invoice.id).invoice_status_code == InvoiceStatus.CREATED.value
+
+
+def test_delete_direct_pay_invoice_not_paid_at_paybc(session):
+    """Assert an invoice PAYBC shows as not paid is deleted."""
+    invoice = _direct_pay_invoice()
+
+    with patch(QUERY_ORDER_STATUS, return_value=MagicMock(paymentstatus="CREATED")):
+        PaymentService.delete_invoice(invoice.id)
+
+    assert Invoice.find_by_id(invoice.id).invoice_status_code == InvoiceStatus.DELETED.value

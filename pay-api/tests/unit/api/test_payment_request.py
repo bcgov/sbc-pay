@@ -330,7 +330,7 @@ def test_zero_dollar_payment_creation_for_unaffiliated_entity(session, client, j
     assert schema_utils.validate(rv.json, "invoice")[0]
 
 
-def test_delete_payment(session, client, jwt, app):
+def test_delete_payment(session, client, jwt, app, mocker):
     """Assert that the endpoint returns 204."""
     token = jwt.create_jwt(get_claims(), token_header)
     headers = {"Authorization": f"Bearer {token}", "content-type": "application/json"}
@@ -341,6 +341,11 @@ def test_delete_payment(session, client, jwt, app):
         headers=headers,
     )
     pay_id = rv.json.get("id")
+    # Prism always answers PAID, which would now block the delete.
+    mocker.patch(
+        "pay_api.services.direct_sale_service.DirectSaleService.query_order_status",
+        return_value=mocker.MagicMock(paymentstatus="CREATED"),
+    )
     rv = client.delete(f"/api/v1/payment-requests/{pay_id}", headers=headers)
     assert rv.status_code == 202
 

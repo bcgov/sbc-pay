@@ -20,28 +20,38 @@ from threading import Thread
 from typing import Any
 
 from flask import copy_current_request_context, current_app
+from requests.exceptions import HTTPError
+from sbc_common_components.utils.enums import QueueMessageTypes
 
 from pay_api.exceptions import BusinessException
 from pay_api.factory.payment_system_factory import PaymentSystemFactory
 from pay_api.models import CfsAccount as CfsAccountModel
 from pay_api.models import PaymentAccount as PaymentAccountModel
 from pay_api.models.receipt import Receipt
+from pay_api.services import gcp_queue_publisher
 from pay_api.services.cfs_service import CFSService
 from pay_api.services.code import Code as CodeService
 from pay_api.services.direct_sale_service import STATUS_PAID, DirectSaleService
 from pay_api.services.email_service import send_receipt_notification
 from pay_api.utils.constants import EDIT_ROLE
 from pay_api.utils.enums import (
+    CorpType,
     InvoiceReferenceStatus,
     InvoiceStatus,
     LineItemStatus,
     PaymentMethod,
     PaymentStatus,
+    QueueSources,
     TransactionStatus,
 )
 from pay_api.utils.errors import Error
 from pay_api.utils.user_context import UserContext, user_context
-from pay_api.utils.util import generate_transaction_number, get_str_by_path, is_valid_redirect_url
+from pay_api.utils.util import (
+    generate_transaction_number,
+    get_str_by_path,
+    get_topic_for_corp_type,
+    is_valid_redirect_url,
+)
 
 from .base_payment_system import PaymentSystemService  # noqa: TC001
 from .fee_schedule import FeeSchedule
@@ -418,8 +428,8 @@ class PaymentService:  # pylint: disable=too-few-public-methods
         pay_service.complete_post_invoice(invoice, None)
 
     @classmethod
-    def _cancel_cfs_invoice_for_switch(cls, invoice: Invoice, invoice_reference: InvoiceReference, current_method: str):
-        """Reverse the invoice in CAS, refusing if CAS doesn't show the full amount still owing."""
+    def _ensure_cfs_invoice_fully_owing(cls, invoice: Invoice, invoice_reference: InvoiceReference):
+        """Raise unless CAS shows the full amount still owing on the invoice."""
         cfs_account = CfsAccountModel.find_by_id(invoice.cfs_account_id) if invoice.cfs_account_id else None
         if not cfs_account:
             raise BusinessException(Error.CFS_INVOICE_BALANCE_MISMATCH)
@@ -435,6 +445,11 @@ class PaymentService:  # pylint: disable=too-few-public-methods
                 owing,
             )
             raise BusinessException(Error.CFS_INVOICE_BALANCE_MISMATCH)
+
+    @classmethod
+    def _cancel_cfs_invoice_for_switch(cls, invoice: Invoice, invoice_reference: InvoiceReference, current_method: str):
+        """Reverse the invoice in CAS, refusing if CAS doesn't show the full amount still owing."""
+        cls._ensure_cfs_invoice_fully_owing(invoice, invoice_reference)
         PaymentSystemFactory.create_from_payment_method(current_method).cancel_invoice(
             PaymentAccount.find_by_id(invoice.payment_account_id), invoice_reference.invoice_number
         )
@@ -476,8 +491,9 @@ class PaymentService:  # pylint: disable=too-few-public-methods
 
         Does the following;
         1. Check if payment is eligible to be deleted.
-        2. Mark the payment and invoices records as deleted.
-        3. Publish message to queue
+        2. Reverse the invoice in the payment system, if one was created there.
+        3. Mark the payment and invoice records as deleted.
+        4. Publish a PAYMENT event with statusCode DELETED.
         """
         # update transaction function will update the status from PayBC
         _update_active_transactions(invoice_id)
@@ -492,12 +508,16 @@ class PaymentService:  # pylint: disable=too-few-public-methods
         payment = Payment.find_payment_for_invoice(invoice_id)
         _check_if_invoice_can_be_deleted(invoice, payment)
 
+        invoice_reference = InvoiceReference.find_active_reference_by_invoice_id(invoice.id)
+        if invoice_reference and invoice.payment_method_code == PaymentMethod.ONLINE_BANKING.value:
+            # A receipt may have landed in CAS before pay-queue reconciled it.
+            cls._ensure_cfs_invoice_fully_owing(invoice, invoice_reference)
+
         if payment:
             payment.payment_status_code = PaymentStatus.DELETED.value
             payment.flush()
 
         # Cancel invoice
-        invoice_reference = InvoiceReference.find_active_reference_by_invoice_id(invoice.id)
         payment_account = PaymentAccount.find_by_id(invoice.payment_account_id)
 
         if invoice_reference:
@@ -515,6 +535,7 @@ class PaymentService:  # pylint: disable=too-few-public-methods
             invoice_reference.flush()
 
         invoice.save()
+        _publish_deleted_event(invoice._dao)  # pylint: disable=protected-access
 
         current_app.logger.debug(">delete_invoice")
 
@@ -525,7 +546,7 @@ class PaymentService:  # pylint: disable=too-few-public-methods
         invoice = Invoice.find_by_id(invoice_id, one_of_roles=[EDIT_ROLE])
 
         _check_if_invoice_can_be_deleted(invoice)
-        invoice.payment_status_code = InvoiceStatus.DELETE_ACCEPTED.value
+        invoice.invoice_status_code = InvoiceStatus.DELETE_ACCEPTED.value
         invoice.save()
 
         @copy_current_request_context
@@ -581,9 +602,34 @@ def _update_active_transactions(invoice_id: int):
         PaymentTransaction.update_transaction(transaction.id, pay_response_url=None)
 
 
+def _publish_deleted_event(invoice):
+    """Tell the product the invoice was deleted."""
+    if invoice.corp_type_code in (CorpType.CSO.value, CorpType.RPT.value, CorpType.VS.value):
+        return
+    status_code = InvoiceStatus.DELETED.value
+    try:
+        gcp_queue_publisher.publish_to_queue(
+            gcp_queue_publisher.QueueMessage(
+                source=QueueSources.PAY_API.value,
+                message_type=QueueMessageTypes.PAYMENT.value,
+                payload=PaymentTransaction.create_event_payload(invoice, status_code),
+                topic=get_topic_for_corp_type(invoice.corp_type_code),
+                corp_type=invoice.corp_type_code,
+                attributes={
+                    "statusCode": status_code,
+                    "corpTypeCode": invoice.corp_type_code,
+                    "paymentMethod": invoice.payment_method_code,
+                },
+            )
+        )
+    except Exception as e:  # NOQA pylint: disable=broad-except
+        current_app.logger.error(f"Failed to publish DELETED event for invoice {invoice.id}: {e}", exc_info=True)
+
+
 def _check_if_invoice_can_be_deleted(invoice: Invoice, payment: Payment = None):
     if invoice.invoice_status_code in (
         InvoiceStatus.PAID.value,
+        InvoiceStatus.PARTIAL.value,
         InvoiceStatus.DELETED.value,
         InvoiceStatus.APPROVED.value,
     ):
@@ -603,24 +649,38 @@ def _paybc_receipt_is_synced(invoice: Invoice):
     invoice_model = getattr(invoice, "_dao", invoice)
     try:
         paybc_invoice = DirectSaleService.query_order_status(invoice_model, InvoiceReferenceStatus.ACTIVE.value)
-        if paybc_invoice.paymentstatus not in STATUS_PAID:
+    except HTTPError as e:
+        if e.response is not None and e.response.status_code == 404:
+            # PAYBC has no order for this invoice, so it was never paid there.
+            current_app.logger.info(f"Invoice {invoice.id} not found at PAYBC, ok to delete")
             return
-        if not (
-            transaction := PaymentTransaction.should_process_transaction(
-                invoice.id, [TransactionStatus.CREATED.value, TransactionStatus.FAILED.value]
-            )
-        ):
-            return
+        _raise_paybc_unavailable(invoice, e)
+    except Exception as e:  # NOQA pylint: disable=broad-except
+        _raise_paybc_unavailable(invoice, e)
+
+    if paybc_invoice.paymentstatus not in STATUS_PAID:
+        return
+
+    transaction = PaymentTransaction.should_process_transaction(
+        invoice.id, [TransactionStatus.CREATED.value, TransactionStatus.FAILED.value]
+    )
+    if not transaction:
+        current_app.logger.error(f"Invoice {invoice.id} is paid at PAYBC but has no transaction to sync")
+        raise BusinessException(Error.COMPLETED_PAYMENT)
+    try:
         # check existing payment status in PayBC and save receipt
         PaymentTransaction.update_transaction(transaction.id, pay_response_url=None)
-    except Exception as e:
-        current_app.logger.error(
-            f"PAYBC unavailable while verifying invoice {invoice.id} before delete: {str(e)}",
-            exc_info=True,
-        )
-        raise BusinessException(Error.SERVICE_UNAVAILABLE) from e
-    else:
-        raise BusinessException(Error.COMPLETED_PAYMENT)
+    except Exception as e:  # NOQA pylint: disable=broad-except
+        _raise_paybc_unavailable(invoice, e)
+    raise BusinessException(Error.COMPLETED_PAYMENT)
+
+
+def _raise_paybc_unavailable(invoice: Invoice, error: Exception):
+    current_app.logger.error(
+        f"PAYBC unavailable while verifying invoice {invoice.id} before delete: {str(error)}",
+        exc_info=True,
+    )
+    raise BusinessException(Error.SERVICE_UNAVAILABLE) from error
 
 
 def _get_payment_method(payment_request: dict, payment_account: PaymentAccount):

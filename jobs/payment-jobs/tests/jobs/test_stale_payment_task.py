@@ -148,3 +148,31 @@ def test_delete_marked_payments_direct_pay(session, connector_scenario, expected
 
     updated_invoice = InvoiceModel.find_by_id(invoice.id)
     assert updated_invoice.invoice_status_code == expected_invoice_status
+
+
+def test_delete_marked_payments_continues_after_unexpected_error(session):
+    """Assert an unexpected error on one invoice doesn't stop the rest from being deleted."""
+    account = factory_create_pad_account(auth_account_id="1234", payment_method=PaymentMethod.DIRECT_PAY.value)
+    failing = factory_invoice(
+        payment_account=account,
+        status_code=InvoiceStatus.DELETE_ACCEPTED.value,
+        payment_method_code=PaymentMethod.DIRECT_PAY.value,
+    )
+    ok = factory_invoice(
+        payment_account=account,
+        status_code=InvoiceStatus.DELETE_ACCEPTED.value,
+        payment_method_code=PaymentMethod.DIRECT_PAY.value,
+    )
+
+    def _delete(invoice_id):
+        if invoice_id == failing.id:
+            raise HTTPError("CAS down")
+        invoice = InvoiceModel.find_by_id(invoice_id)
+        invoice.invoice_status_code = InvoiceStatus.DELETED.value
+        invoice.save()
+
+    with patch("tasks.stale_payment_task.PaymentService.delete_invoice", side_effect=_delete):
+        StalePaymentTask._delete_marked_payments()
+
+    assert InvoiceModel.find_by_id(failing.id).invoice_status_code == InvoiceStatus.DELETE_ACCEPTED.value
+    assert InvoiceModel.find_by_id(ok.id).invoice_status_code == InvoiceStatus.DELETED.value
