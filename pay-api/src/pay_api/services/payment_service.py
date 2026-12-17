@@ -20,13 +20,13 @@ from threading import Thread
 from typing import Any
 
 from flask import copy_current_request_context, current_app
-from requests.exceptions import HTTPError
 from sbc_common_components.utils.enums import QueueMessageTypes
 
 from pay_api.exceptions import BusinessException
 from pay_api.factory.payment_system_factory import PaymentSystemFactory
 from pay_api.models import CfsAccount as CfsAccountModel
 from pay_api.models import PaymentAccount as PaymentAccountModel
+from pay_api.models import PaymentTransaction as PaymentTransactionModel
 from pay_api.models.receipt import Receipt
 from pay_api.services import gcp_queue_publisher
 from pay_api.services.cfs_service import CFSService
@@ -646,15 +646,13 @@ def _check_if_invoice_can_be_deleted(invoice: Invoice, payment: Payment = None):
 
 def _paybc_receipt_is_synced(invoice: Invoice):
     """Check if a DIRECT_PAY invoice can be deleted by verifying PAYBC receipt status."""
+    if not PaymentTransactionModel.find_by_invoice_id(invoice.id):
+        # PAYBC payment URLs are only issued with a transaction, so this invoice was never payable there.
+        current_app.logger.info(f"Invoice {invoice.id} has no payment transaction, skipping PAYBC check")
+        return
     invoice_model = getattr(invoice, "_dao", invoice)
     try:
         paybc_invoice = DirectSaleService.query_order_status(invoice_model, InvoiceReferenceStatus.ACTIVE.value)
-    except HTTPError as e:
-        if e.response is not None and e.response.status_code == 404:
-            # PAYBC has no order for this invoice, so it was never paid there.
-            current_app.logger.info(f"Invoice {invoice.id} not found at PAYBC, ok to delete")
-            return
-        _raise_paybc_unavailable(invoice, e)
     except Exception as e:  # NOQA pylint: disable=broad-except
         _raise_paybc_unavailable(invoice, e)
 
@@ -665,7 +663,7 @@ def _paybc_receipt_is_synced(invoice: Invoice):
         invoice.id, [TransactionStatus.CREATED.value, TransactionStatus.FAILED.value]
     )
     if not transaction:
-        current_app.logger.error(f"Invoice {invoice.id} is paid at PAYBC but has no transaction to sync")
+        current_app.logger.error(f"Invoice {invoice.id} is paid at PAYBC but has no open transaction to sync")
         raise BusinessException(Error.COMPLETED_PAYMENT)
     try:
         # check existing payment status in PayBC and save receipt

@@ -28,6 +28,7 @@ from sbc_common_components.utils.enums import QueueMessageTypes
 from pay_api.exceptions import BusinessException, ServiceUnavailableException
 from pay_api.models import CfsAccount, FeeSchedule, Invoice, Payment, PaymentAccount
 from pay_api.models import FeeCode as FeeCodeModel
+from pay_api.models import PaymentTransaction as PaymentTransactionModel
 from pay_api.models import RoutingSlip as RoutingSlipModel
 from pay_api.services import CFSService
 from pay_api.services.fee_schedule import FeeSchedule as FeeScheduleService
@@ -36,7 +37,7 @@ from pay_api.services.payment_account import PaymentAccount as PaymentAccountSer
 from pay_api.services.payment_line_item import PaymentLineItem
 from pay_api.services.payment_service import PaymentService
 from pay_api.utils.constants import ALL_ALLOWED_ROLES, EDIT_ROLE
-from pay_api.utils.enums import InvoiceStatus, PaymentMethod, PaymentStatus, RoutingSlipStatus
+from pay_api.utils.enums import InvoiceStatus, PaymentMethod, PaymentStatus, RoutingSlipStatus, TransactionStatus
 from pay_api.utils.errors import Error
 from tests.utilities.base_test import (
     factory_corp_type_model,
@@ -275,7 +276,8 @@ def test_delete_direct_pay_invoice_pay_connector_down(session, auth_mock, public
     invoice = factory_invoice(payment_account, payment_method_code=PaymentMethod.DIRECT_PAY.value)
     invoice.save()
     invoice_reference = factory_invoice_reference(invoice.id).save()
-    factory_payment(invoice_number=invoice_reference.invoice_number).save()
+    payment = factory_payment(invoice_number=invoice_reference.invoice_number).save()
+    factory_payment_transaction(payment.id, status_code=TransactionStatus.FAILED.value).save()
 
     with patch(
         "pay_api.services.payment_service.DirectSaleService.query_order_status",
@@ -908,12 +910,18 @@ def test_delete_invoice_publish_failure_keeps_delete(session):
 QUERY_ORDER_STATUS = "pay_api.services.payment_service.DirectSaleService.query_order_status"
 
 
-def _direct_pay_invoice():
+def _direct_pay_invoice(with_transaction=True):
     payment_account = factory_payment_account()
     payment_account.save()
     invoice = factory_invoice(payment_account, payment_method_code=PaymentMethod.DIRECT_PAY.value)
     invoice.save()
-    factory_invoice_reference(invoice.id).save()
+    invoice_reference = factory_invoice_reference(invoice.id).save()
+    if with_transaction:
+        payment = factory_payment(
+            invoice_number=invoice_reference.invoice_number, payment_method_code=PaymentMethod.DIRECT_PAY.value
+        ).save()
+        # FAILED: still counts for the delete check, but delete_invoice won't sync it with PAYBC first.
+        factory_payment_transaction(payment.id, status_code=TransactionStatus.FAILED.value).save()
     return invoice
 
 
@@ -923,19 +931,20 @@ def _http_error(status_code):
     return HTTPError(f"{status_code} Error", response=response)
 
 
-def test_delete_direct_pay_invoice_not_found_at_paybc(session):
-    """Assert a DIRECT_PAY invoice PAYBC has no order for (404) can be deleted."""
-    invoice = _direct_pay_invoice()
+def test_delete_direct_pay_invoice_without_transaction_skips_paybc(session):
+    """Assert a DIRECT_PAY invoice with no payment transaction is deleted without asking PAYBC."""
+    invoice = _direct_pay_invoice(with_transaction=False)
 
-    with patch(QUERY_ORDER_STATUS, side_effect=_http_error(404)):
+    with patch(QUERY_ORDER_STATUS) as mock_query:
         PaymentService.delete_invoice(invoice.id)
 
+    mock_query.assert_not_called()
     assert Invoice.find_by_id(invoice.id).invoice_status_code == InvoiceStatus.DELETED.value
 
 
-@pytest.mark.parametrize("status_code", [400, 500, 502])
+@pytest.mark.parametrize("status_code", [400, 404, 500, 502])
 def test_delete_direct_pay_invoice_paybc_error_blocks_delete(session, status_code):
-    """Assert any PAYBC error other than 404 still blocks the delete."""
+    """Assert any PAYBC error, 404 included, blocks the delete once a transaction exists."""
     invoice = _direct_pay_invoice()
 
     with patch(QUERY_ORDER_STATUS, side_effect=_http_error(status_code)), pytest.raises(BusinessException) as excinfo:
@@ -946,8 +955,11 @@ def test_delete_direct_pay_invoice_paybc_error_blocks_delete(session, status_cod
 
 
 def test_delete_direct_pay_invoice_paid_without_transaction_blocks_delete(session):
-    """Assert an invoice PAYBC shows as paid is not deleted even with no transaction to sync."""
+    """Assert an invoice PAYBC shows as paid is not deleted even with no open transaction to sync."""
     invoice = _direct_pay_invoice()
+    transaction = PaymentTransactionModel.find_by_invoice_id(invoice.id)[0]
+    transaction.status_code = TransactionStatus.CANCELLED.value
+    transaction.save()
 
     with (
         patch(QUERY_ORDER_STATUS, return_value=MagicMock(paymentstatus="PAID")),

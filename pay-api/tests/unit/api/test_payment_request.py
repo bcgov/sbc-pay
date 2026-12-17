@@ -330,7 +330,7 @@ def test_zero_dollar_payment_creation_for_unaffiliated_entity(session, client, j
     assert schema_utils.validate(rv.json, "invoice")[0]
 
 
-def test_delete_payment(session, client, jwt, app, mocker):
+def test_delete_payment(session, client, jwt, app):
     """Assert that the endpoint returns 204."""
     token = jwt.create_jwt(get_claims(), token_header)
     headers = {"Authorization": f"Bearer {token}", "content-type": "application/json"}
@@ -341,11 +341,6 @@ def test_delete_payment(session, client, jwt, app, mocker):
         headers=headers,
     )
     pay_id = rv.json.get("id")
-    # Prism always answers PAID, which would now block the delete.
-    mocker.patch(
-        "pay_api.services.direct_sale_service.DirectSaleService.query_order_status",
-        return_value=mocker.MagicMock(paymentstatus="CREATED"),
-    )
     rv = client.delete(f"/api/v1/payment-requests/{pay_id}", headers=headers)
     assert rv.status_code == 202
 
@@ -381,6 +376,18 @@ def test_payment_delete_when_paybc_is_down(session, client, jwt, app):
         headers=headers,
     )
     pay_id = rv.json.get("id")
+    # A transaction makes the delete ask PAYBC.
+    rv = client.post(
+        f"/api/v1/payment-requests/{pay_id}/transactions",
+        data=json.dumps(
+            {
+                "clientSystemUrl": "http://localhost:8080/coops-web/transactions/transaction_id=abcd",
+                "payReturnUrl": "http://localhost:8080/pay-web",
+            }
+        ),
+        headers=headers,
+    )
+    assert rv.status_code == 201
 
     with patch(
         "pay_api.services.oauth_service.requests.post",
