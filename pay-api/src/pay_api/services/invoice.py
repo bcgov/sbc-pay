@@ -58,7 +58,6 @@ from pay_api.utils.util import (
     get_week_start_and_end_date,
 )
 
-
 # Statuses UnpaidInvoiceCleanupTask deletes for OB; PARTIAL is never deleted.
 OB_DUE_DATE_STATUSES = (InvoiceStatus.CREATED.value, InvoiceStatus.SETTLEMENT_SCHEDULED.value)
 
