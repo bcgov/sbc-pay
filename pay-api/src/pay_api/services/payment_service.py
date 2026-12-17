@@ -25,7 +25,6 @@ from sbc_common_components.utils.enums import QueueMessageTypes
 from pay_api.exceptions import BusinessException
 from pay_api.factory.payment_system_factory import PaymentSystemFactory
 from pay_api.models import CfsAccount as CfsAccountModel
-from pay_api.models import Invoice as InvoiceModel
 from pay_api.models import PaymentAccount as PaymentAccountModel
 from pay_api.models import PaymentTransaction as PaymentTransactionModel
 from pay_api.models.invoice import ob_overdue_date
@@ -427,7 +426,7 @@ class PaymentService:  # pylint: disable=too-few-public-methods
         invoice.invoice_status_code = pay_service.get_default_invoice_status()
         if target_method == PaymentMethod.ONLINE_BANKING.value:
             # Switching to OB restarts the unpaid-invoice cleanup clock.
-            InvoiceModel.find_by_id(invoice.id).overdue_date = ob_overdue_date(datetime.now(tz=UTC))
+            invoice.overdue_date = ob_overdue_date(datetime.now(tz=UTC))
         invoice.save()
         # Same as a newly created invoice, e.g. EFT/PAD release the record to the partner.
         pay_service.complete_post_invoice(invoice, None)

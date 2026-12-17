@@ -16,8 +16,6 @@ depends_on = None
 
 def upgrade():
     op.execute("set statement_timeout=20000;")
-    # Clock starts at the later of created_on and the latest claimed link (the job's old rule). overdue_date is
-    # 23:59:59 Pacific on start date + 14 days, stored as naive UTC like ob_overdue_date().
     op.execute("""
                UPDATE invoices i
                SET overdue_date = (

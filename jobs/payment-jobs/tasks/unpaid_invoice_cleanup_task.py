@@ -49,7 +49,6 @@ class UnpaidInvoiceCleanupTask:  # pylint: disable=too-few-public-methods
 
     @classmethod
     def _find_candidates(cls) -> list[InvoiceModel]:
-        # overdue_date is naive UTC.
         now = datetime.now(tz=UTC).replace(tzinfo=None)
         return (
             db.session.query(InvoiceModel)
