@@ -2464,7 +2464,7 @@ files = [
 
 [[package]]
 name = "pay-api"
-version = "2.3.1"
+version = "2.4.0"
 description = ""
 optional = false
 python-versions = "^3.12"
@@ -2550,7 +2550,7 @@ werkzeug = "^3.1.9"
 type = "git"
 url = "https://github.com/Jxio/sbc-pay.git"
 reference = "35778"
-resolved_reference = "14673a20bdc5206275b01200f4cf004205d47ce8"
+resolved_reference = "e5f2c87f217d462c804bed4b0ee1eca4f5797950"
 subdirectory = "pay-api"
 
 [[package]]
