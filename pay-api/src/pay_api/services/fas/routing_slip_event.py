@@ -34,10 +34,11 @@ class RoutingSlipEventEntry(Serializable):
     id: int
     event_type: str
     created_on: datetime
+    event_date: datetime
     from_status: str | None = None
     to_status: str | None = None
     amount: Decimal | None = None
-    balance: Decimal | None = None
+    balance: Decimal = Decimal("0")
     comment: str | None = None
     invoice_id: int | None = None
     # Empty when the change was made by a job or the queue
@@ -72,13 +73,14 @@ class RoutingSlipEvent:
         for row in rows:
             days_in_status = None
             if row.event_type in status_events and row.to_status:
-                days_in_status = max((_as_utc(status_ended_on) - _as_utc(row.created_on)).days, 0)
-                status_ended_on = row.created_on
+                days_in_status = max((_as_utc(status_ended_on) - _as_utc(row.event_date)).days, 0)
+                status_ended_on = row.event_date
             entries.append(
                 RoutingSlipEventEntry(
                     id=row.id,
                     event_type=row.event_type,
                     created_on=row.created_on,
+                    event_date=row.event_date,
                     from_status=row.from_status,
                     to_status=row.to_status,
                     amount=row.amount,

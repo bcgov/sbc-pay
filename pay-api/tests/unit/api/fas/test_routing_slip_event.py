@@ -321,6 +321,23 @@ def test_events_user_name_truncated(session, client, jwt, monkeypatch):
     assert len(routing_slip_event.created_name) == 100
 
 
+def test_events_ordered_by_event_date(session, client, jwt):
+    """A backfilled event sits where it happened in the history, not where it was written."""
+    headers = _headers(jwt)
+    rs_number = _create_routing_slip(client, headers)["number"]
+    routing_slip = RoutingSlipModel.find_by_number(rs_number)
+    happened_on = datetime(2020, 1, 1, tzinfo=UTC)
+    RoutingSlipEventModel.record(
+        routing_slip, RoutingSlipEventType.COMMENT, comment="backfilled", event_date=happened_on
+    ).save()
+
+    items = _events(client, headers, rs_number)
+
+    assert items[-1]["comment"] == "backfilled"
+    assert items[-1]["eventDate"].startswith("2020-01-01")
+    assert all(item["balance"] is not None for item in items)
+
+
 def test_events_invalid_routing_slip(session, client, jwt):
     """An unknown routing slip number returns 400."""
     rv = client.get("/api/v1/fas/routing-slips/000000000/events", headers=_headers(jwt))
@@ -345,11 +362,13 @@ def test_days_in_status():
         return SimpleNamespace(
             id=row_id,
             event_type=event_type.value,
-            created_on=now - timedelta(days=days_ago),
+            # Written today (e.g. backfilled); the history goes by event_date
+            created_on=now,
+            event_date=now - timedelta(days=days_ago),
             from_status=None,
             to_status=to_status,
             amount=None,
-            balance=None,
+            balance=0,
             comment=None,
             invoice_id=None,
             created_by=None,

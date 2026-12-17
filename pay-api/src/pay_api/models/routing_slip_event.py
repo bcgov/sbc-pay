@@ -54,6 +54,7 @@ class RoutingSlipEvent(BaseModel):
             "created_by",
             "created_name",
             "created_on",
+            "event_date",
             "event_type",
             "from_status",
             "invoice_id",
@@ -66,12 +67,16 @@ class RoutingSlipEvent(BaseModel):
     # Money moved by this event (negative when it reduces the balance); empty when nothing moved
     amount = db.Column(db.Numeric(19, 2), nullable=True)
     # Routing slip remaining amount right after this event
-    balance = db.Column(db.Numeric(19, 2), nullable=True)
+    balance = db.Column(db.Numeric(19, 2), nullable=False)
     comment = db.Column(db.String(COMMENT_MAX_LENGTH), nullable=True)
     # Empty when the change was made by a job or the queue (no user)
     created_by = db.Column(db.String(CREATED_BY_MAX_LENGTH), nullable=True)
     created_name = db.Column(db.String(CREATED_NAME_MAX_LENGTH), nullable=True)
+    # When the row was written
     created_on = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.now(tz=UTC))
+    # When the event happened, and where it sits in the history. Same as created_on unless set otherwise,
+    # e.g. when backfilling history or re-recording an event after a job failure.
+    event_date = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.now(tz=UTC))
     event_type = db.Column(db.String(50), nullable=False)
     # For STATUS_CHANGE these are routing slip statuses, for REFUND_STATUS_CHANGE cheque refund statuses
     from_status = db.Column(db.String(50), nullable=True)
@@ -81,12 +86,12 @@ class RoutingSlipEvent(BaseModel):
 
     routing_slip = relationship("RoutingSlip", foreign_keys=[routing_slip_id], lazy="select")
 
-    __table_args__ = (db.Index("ix_routing_slip_events_rs_id_created_on", "routing_slip_id", "created_on"),)
+    __table_args__ = (db.Index("ix_routing_slip_events_rs_id_event_date", "routing_slip_id", "event_date"),)
 
     @classmethod
     def find_by_routing_slip_id(cls, routing_slip_id: int) -> list[Self]:
         """Return the events of a routing slip, newest first."""
-        return cls.query.filter_by(routing_slip_id=routing_slip_id).order_by(cls.created_on.desc(), cls.id.desc()).all()
+        return cls.query.filter_by(routing_slip_id=routing_slip_id).order_by(cls.event_date.desc(), cls.id.desc()).all()
 
     @classmethod
     def record(cls, routing_slip, event_type: RoutingSlipEventType, **kwargs) -> Self:
@@ -101,7 +106,7 @@ class RoutingSlipEvent(BaseModel):
         routing_slip_event = cls(
             routing_slip=routing_slip,
             event_type=event_type.value,
-            balance=routing_slip.remaining_amount,
+            balance=_balance(routing_slip),
             created_by=user_name,
             created_name=name,
             **kwargs,
@@ -124,11 +129,17 @@ def _current_user() -> tuple[str | None, str | None]:
     try:
         user_name, name = _user()
     except Exception:  # noqa: BLE001 - event tracking must never stop the change itself
+        current_app.logger.debug("No user context for routing slip event, recording as system")
         return None, None
     return (
         user_name[:CREATED_BY_MAX_LENGTH] if user_name else user_name,
         name[:CREATED_NAME_MAX_LENGTH] if name else name,
     )
+
+
+def _balance(routing_slip):
+    """Remaining amount right after the event; routing_slips.remaining_amount can be empty."""
+    return routing_slip.remaining_amount or 0
 
 
 def _changed(state, attr: str):
@@ -178,7 +189,7 @@ def _track_routing_slip_events(session: Session, flush_context, instances):  # n
                         "event_type": RoutingSlipEventType.CREATED.value,
                         "to_status": obj.status,
                         "amount": obj.total,
-                        "balance": obj.remaining_amount,
+                        "balance": _balance(obj),
                     }
                 )
 
@@ -188,7 +199,7 @@ def _track_routing_slip_events(session: Session, flush_context, instances):  # n
             state = inspect(obj)
             status = _changed(state, "status")
             refund_status = _changed(state, "refund_status")
-            row = {"routing_slip": obj, "balance": obj.remaining_amount}
+            row = {"routing_slip": obj, "balance": _balance(obj)}
             if not status and not refund_status:
                 remaining = _changed(state, "remaining_amount")
                 if remaining and not _pending_money_event(session, obj):
