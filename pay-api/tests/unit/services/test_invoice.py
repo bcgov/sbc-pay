@@ -21,6 +21,7 @@ from datetime import UTC, date, datetime
 from unittest.mock import patch
 
 import pytest
+import pytz
 
 from pay_api.exceptions import BusinessException
 from pay_api.models import FeeSchedule
@@ -167,9 +168,12 @@ def test_check_for_auth_linking_key(
     assert called_kwargs.get("one_of_roles") == ALL_ALLOWED_ROLES
 
 
-def _ob_invoice(
-    created_on, status_code=InvoiceStatus.CREATED.value, payment_method=PaymentMethod.ONLINE_BANKING.value
-):
+def _pacific_as_utc(local: datetime) -> datetime:
+    """Return a Pacific wall time as naive UTC, the way overdue_date is stored."""
+    return pytz.timezone("America/Vancouver").localize(local).astimezone(UTC).replace(tzinfo=None)
+
+
+def _ob_invoice(created_on, status_code=InvoiceStatus.CREATED.value, payment_method=PaymentMethod.ONLINE_BANKING.value):
     payment_account = factory_payment_account(payment_method_code=payment_method)
     payment_account.save()
     invoice = factory_invoice(
@@ -199,8 +203,7 @@ def test_payment_due_date_ob(session, created_on, expected):
 def test_payment_due_date_reads_overdue_date(session):
     """Assert the due date follows overdue_date, e.g. after a switch to OB restarted it."""
     invoice = _ob_invoice(datetime(2026, 12, 1, 18, 0, tzinfo=UTC))
-    # Dec 19 23:59:59 PST.
-    invoice.overdue_date = datetime(2026, 12, 20, 7, 59, 59)
+    invoice.overdue_date = _pacific_as_utc(datetime(2026, 12, 19, 23, 59, 59))
     invoice.save()
     assert Invoice_service.payment_due_date(invoice) == date(2026, 12, 19)
 

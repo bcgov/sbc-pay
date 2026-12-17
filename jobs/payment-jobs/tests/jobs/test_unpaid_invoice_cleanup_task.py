@@ -18,6 +18,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import pytest
+import pytz
 
 from pay_api.exceptions import BusinessException
 from pay_api.models import db
@@ -68,8 +69,9 @@ def test_ob_overdue_date_defaults_from_created_on(session, cleanup_config):
         payment_method_code=PaymentMethod.ONLINE_BANKING.value,
         created_on=datetime(2026, 12, 1, 18, 0, tzinfo=UTC),
     )
-    # Due Dec 15 23:59:59 PST (Dec 16 07:59:59 UTC).
-    assert invoice.overdue_date == datetime(2026, 12, 16, 7, 59, 59)
+    # Offset comes from the tz database: BC is on permanent UTC-7 from March 2026.
+    expected = pytz.timezone("America/Vancouver").localize(datetime(2026, 12, 15, 23, 59, 59))
+    assert invoice.overdue_date == expected.astimezone(UTC).replace(tzinfo=None)
 
 
 def test_deletes_overdue_unpaid_ob_invoices(session, cleanup_config):

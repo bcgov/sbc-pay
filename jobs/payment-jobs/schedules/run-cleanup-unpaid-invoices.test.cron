@@ -1,2 +1,2 @@
-# 6 pm PDT/PST, before run-create-cfs-invoices (7 pm) so deleted invoices never reach CAS
+# 6 pm Pacific, before run-create-cfs-invoices (7 pm) so deleted invoices never reach CAS
 0 18 * * *
