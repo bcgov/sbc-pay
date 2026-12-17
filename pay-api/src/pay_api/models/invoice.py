@@ -15,12 +15,13 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal  # noqa: TC003
 
 import pytz
 from attrs import define
 from dateutil.relativedelta import relativedelta
+from flask import current_app
 from marshmallow import fields, post_dump
 from sqlalchemy import ForeignKey
 from sqlalchemy.dialects.postgresql import JSONB
@@ -40,9 +41,21 @@ from .receipt import ReceiptSchema
 from .refunds_partial import RefundPartialSearch
 
 
+def ob_overdue_date(start: datetime) -> datetime:
+    """Return 23:59:59 Pacific on an OB invoice's due date (start + N days), as naive UTC."""
+    start = start if start.tzinfo else start.replace(tzinfo=UTC)
+    local_tz = pytz.timezone(current_app.config["LEGISLATIVE_TIMEZONE"])
+    due_date = start.astimezone(local_tz).date() + timedelta(days=current_app.config["UNPAID_INVOICE_CLEANUP_DAYS"])
+    overdue = local_tz.localize(datetime.combine(due_date, time(23, 59, 59)))
+    return overdue.astimezone(UTC).replace(tzinfo=None)
+
+
 def determine_overdue_date(context):
     """Determine the overdue date with the correct time offset."""
-    created_on = context.get_current_parameters()["created_on"]
+    params = context.get_current_parameters()
+    created_on = params["created_on"]
+    if params.get("payment_method_code") == PaymentMethod.ONLINE_BANKING.value:
+        return ob_overdue_date(created_on)
     target_date = created_on.date() + relativedelta(months=2, day=15)
     target_datetime = datetime.combine(target_date, datetime.min.time())
     # Correct for daylight savings.

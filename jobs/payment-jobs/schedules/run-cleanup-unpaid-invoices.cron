@@ -1,2 +1,2 @@
-# 8 pm PDT/PST. Enable after the prod candidate query has been reviewed.
-# 0 20 * * *
+# 6 pm PDT/PST, before run-create-cfs-invoices (7 pm) so deleted invoices never reach CAS
+0 18 * * *

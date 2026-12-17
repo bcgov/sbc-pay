@@ -25,8 +25,10 @@ from sbc_common_components.utils.enums import QueueMessageTypes
 from pay_api.exceptions import BusinessException
 from pay_api.factory.payment_system_factory import PaymentSystemFactory
 from pay_api.models import CfsAccount as CfsAccountModel
+from pay_api.models import Invoice as InvoiceModel
 from pay_api.models import PaymentAccount as PaymentAccountModel
 from pay_api.models import PaymentTransaction as PaymentTransactionModel
+from pay_api.models.invoice import ob_overdue_date
 from pay_api.models.receipt import Receipt
 from pay_api.services import gcp_queue_publisher
 from pay_api.services.cfs_service import CFSService
@@ -423,6 +425,9 @@ class PaymentService:  # pylint: disable=too-few-public-methods
         invoice.cfs_account_id = cfs_account.id if cfs_account else None
         invoice.payment_method_code = target_method
         invoice.invoice_status_code = pay_service.get_default_invoice_status()
+        if target_method == PaymentMethod.ONLINE_BANKING.value:
+            # Switching to OB restarts the unpaid-invoice cleanup clock.
+            InvoiceModel.find_by_id(invoice.id).overdue_date = ob_overdue_date(datetime.now(tz=UTC))
         invoice.save()
         # Same as a newly created invoice, e.g. EFT/PAD release the record to the partner.
         pay_service.complete_post_invoice(invoice, None)
@@ -486,14 +491,16 @@ class PaymentService:  # pylint: disable=too-few-public-methods
         return invoice.asdict()
 
     @classmethod
-    def delete_invoice(cls, invoice_id: int):  # pylint: disable=too-many-locals,too-many-statements
+    def delete_invoice(  # pylint: disable=too-many-locals,too-many-statements
+        cls, invoice_id: int, event_status: str = InvoiceStatus.DELETED.value
+    ):
         """Delete invoice related records.
 
         Does the following;
         1. Check if payment is eligible to be deleted.
         2. Reverse the invoice in the payment system, if one was created there.
         3. Mark the payment and invoice records as deleted.
-        4. Publish a PAYMENT event with statusCode DELETED.
+        4. Publish a PAYMENT event with statusCode event_status: DELETED for cancels, EXPIRED from the cleanup jobs.
         """
         # update transaction function will update the status from PayBC
         _update_active_transactions(invoice_id)
@@ -535,7 +542,7 @@ class PaymentService:  # pylint: disable=too-few-public-methods
             invoice_reference.flush()
 
         invoice.save()
-        _publish_deleted_event(invoice._dao)  # pylint: disable=protected-access
+        _publish_deleted_event(invoice._dao, event_status)  # pylint: disable=protected-access
 
         current_app.logger.debug(">delete_invoice")
 
@@ -602,11 +609,10 @@ def _update_active_transactions(invoice_id: int):
         PaymentTransaction.update_transaction(transaction.id, pay_response_url=None)
 
 
-def _publish_deleted_event(invoice):
+def _publish_deleted_event(invoice, status_code: str):
     """Tell the product the invoice was deleted."""
     if invoice.corp_type_code in (CorpType.CSO.value, CorpType.RPT.value, CorpType.VS.value):
         return
-    status_code = InvoiceStatus.DELETED.value
     try:
         gcp_queue_publisher.publish_to_queue(
             gcp_queue_publisher.QueueMessage(
@@ -623,7 +629,7 @@ def _publish_deleted_event(invoice):
             )
         )
     except Exception as e:  # NOQA pylint: disable=broad-except
-        current_app.logger.error(f"Failed to publish DELETED event for invoice {invoice.id}: {e}", exc_info=True)
+        current_app.logger.error(f"Failed to publish {status_code} event for invoice {invoice.id}: {e}", exc_info=True)
 
 
 def _check_if_invoice_can_be_deleted(invoice: Invoice, payment: Payment = None):

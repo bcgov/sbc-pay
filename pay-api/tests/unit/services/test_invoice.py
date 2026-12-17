@@ -17,6 +17,7 @@
 Test-Suite to ensure that the FeeSchedule Service is working as expected.
 """
 
+from datetime import UTC, date, datetime
 from unittest.mock import patch
 
 import pytest
@@ -164,3 +165,67 @@ def test_check_for_auth_linking_key(
     assert called_args[0] == business_identifier
     assert called_kwargs.get("account_id") == expected_account_id
     assert called_kwargs.get("one_of_roles") == ALL_ALLOWED_ROLES
+
+
+def _ob_invoice(
+    created_on, status_code=InvoiceStatus.CREATED.value, payment_method=PaymentMethod.ONLINE_BANKING.value
+):
+    payment_account = factory_payment_account(payment_method_code=payment_method)
+    payment_account.save()
+    invoice = factory_invoice(
+        payment_account=payment_account,
+        status_code=status_code,
+        payment_method_code=payment_method,
+        created_on=created_on,
+    )
+    invoice.save()
+    return invoice
+
+
+@pytest.mark.parametrize(
+    "created_on, expected",
+    [
+        (datetime(2026, 12, 1, 18, 0, tzinfo=UTC), date(2026, 12, 15)),
+        # 05:00 UTC is the previous evening in Pacific time.
+        (datetime(2026, 12, 1, 5, 0, tzinfo=UTC), date(2026, 12, 14)),
+    ],
+)
+def test_payment_due_date_ob(session, created_on, expected):
+    """Assert the OB due date is created_on + UNPAID_INVOICE_CLEANUP_DAYS as a Pacific date."""
+    invoice = _ob_invoice(created_on)
+    assert Invoice_service.payment_due_date(invoice) == expected
+
+
+def test_payment_due_date_reads_overdue_date(session):
+    """Assert the due date follows overdue_date, e.g. after a switch to OB restarted it."""
+    invoice = _ob_invoice(datetime(2026, 12, 1, 18, 0, tzinfo=UTC))
+    # Dec 19 23:59:59 PST.
+    invoice.overdue_date = datetime(2026, 12, 20, 7, 59, 59)
+    invoice.save()
+    assert Invoice_service.payment_due_date(invoice) == date(2026, 12, 19)
+
+
+def test_non_ob_invoice_keeps_eft_overdue_date(session):
+    """Assert non-OB invoices still get the EFT statement overdue date (15th of the month after next)."""
+    invoice = _ob_invoice(datetime(2026, 12, 1, 18, 0, tzinfo=UTC), payment_method=PaymentMethod.DIRECT_PAY.value)
+    assert invoice.overdue_date.date() == date(2027, 2, 15)
+
+
+@pytest.mark.parametrize(
+    "status_code, payment_method",
+    [
+        (InvoiceStatus.PARTIAL.value, PaymentMethod.ONLINE_BANKING.value),
+        (InvoiceStatus.PAID.value, PaymentMethod.ONLINE_BANKING.value),
+        (InvoiceStatus.CREATED.value, PaymentMethod.DIRECT_PAY.value),
+    ],
+)
+def test_payment_due_date_not_shown(session, status_code, payment_method):
+    """Assert no due date for invoices the cleanup job never deletes."""
+    invoice = _ob_invoice(datetime(2026, 12, 1, 18, 0, tzinfo=UTC), status_code, payment_method)
+    assert Invoice_service.payment_due_date(invoice) is None
+
+
+def test_payment_deadline_vars():
+    """Assert the due date is formatted for templates."""
+    assert Invoice_service.payment_deadline_vars(date(2026, 12, 9)) == {"paymentDueDate": "December 9, 2026"}
+    assert Invoice_service.payment_deadline_vars(None) == {}

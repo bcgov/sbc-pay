@@ -17,6 +17,7 @@
 Test-Suite to ensure that the FeeSchedule Service is working as expected.
 """
 
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
@@ -33,12 +34,14 @@ from pay_api.models import RoutingSlip as RoutingSlipModel
 from pay_api.services import CFSService
 from pay_api.services.fee_schedule import FeeSchedule as FeeScheduleService
 from pay_api.services.internal_pay_service import InternalPayService
+from pay_api.services.invoice import Invoice as InvoiceService
 from pay_api.services.payment_account import PaymentAccount as PaymentAccountService
 from pay_api.services.payment_line_item import PaymentLineItem
 from pay_api.services.payment_service import PaymentService
-from pay_api.utils.constants import ALL_ALLOWED_ROLES, EDIT_ROLE
+from pay_api.utils.constants import ALL_ALLOWED_ROLES, EDIT_ROLE, PAYMENT_EVENT_EXPIRED
 from pay_api.utils.enums import InvoiceStatus, PaymentMethod, PaymentStatus, RoutingSlipStatus, TransactionStatus
 from pay_api.utils.errors import Error
+from pay_api.utils.util import current_local_time
 from tests.utilities.base_test import (
     factory_corp_type_model,
     factory_distribution_code,
@@ -414,6 +417,23 @@ def test_convert_to_eft_when_payment_account_is_eft(session, public_user_mock):
     updated = Invoice.find_by_id(invoice.id)
     assert updated.payment_method_code == PaymentMethod.EFT.value
     assert updated.invoice_status_code == InvoiceStatus.APPROVED.value
+
+
+def test_convert_to_ob_restarts_overdue_date(session, public_user_mock):
+    """Switching to OB restarts the unpaid-invoice cleanup clock from now."""
+    account = factory_payment_account(payment_method_code=PaymentMethod.ONLINE_BANKING.value).save()
+    invoice = factory_invoice(
+        payment_account=account,
+        payment_method_code=PaymentMethod.DIRECT_PAY.value,
+        status_code=InvoiceStatus.CREATED.value,
+        created_on=datetime.now(tz=UTC) - timedelta(days=30),
+    ).save()
+    PaymentService._convert_invoice_payment_method(
+        invoice, {"paymentInfo": {"methodOfPayment": PaymentMethod.ONLINE_BANKING.value}}
+    )
+    updated = Invoice.find_by_id(invoice.id)
+    assert updated.payment_method_code == PaymentMethod.ONLINE_BANKING.value
+    assert InvoiceService.payment_due_date(updated) == current_local_time().date() + timedelta(days=14)
 
 
 def test_convert_rejects_other_method_when_payment_account_is_eft(session, public_user_mock):
@@ -863,6 +883,23 @@ def test_delete_invoice_publishes_deleted_event(session):
     assert message.payload["statusCode"] == InvoiceStatus.DELETED.value
     assert message.attributes["statusCode"] == InvoiceStatus.DELETED.value
     assert message.corp_type == invoice.corp_type_code
+
+
+def test_delete_invoice_publishes_expired_event(session):
+    """Assert the cleanup jobs' EXPIRED status goes on the message while the invoice is still DELETED."""
+    invoice = _ob_invoice_in_cas()
+
+    with (
+        patch("pay_api.services.payment_service.CFSService.get_invoice", return_value={"amount_due": 50}),
+        patch("pay_api.services.cfs_service.CFSService.reverse_invoice"),
+        patch(PUBLISH) as mock_publish,
+    ):
+        PaymentService.delete_invoice(invoice.id, PAYMENT_EVENT_EXPIRED)
+
+    message = mock_publish.call_args.args[0]
+    assert message.payload["statusCode"] == PAYMENT_EVENT_EXPIRED
+    assert message.attributes["statusCode"] == PAYMENT_EVENT_EXPIRED
+    assert Invoice.find_by_id(invoice.id).invoice_status_code == InvoiceStatus.DELETED.value
 
 
 def test_refused_delete_does_not_publish(session):

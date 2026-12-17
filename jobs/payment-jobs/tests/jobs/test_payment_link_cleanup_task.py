@@ -61,7 +61,7 @@ def test_cleanup_marks_expired_unclaimed_created_invoice_as_deleted(session, app
         count = PaymentLinkCleanupTask.cleanup_expired_links()
 
     assert count == 1
-    mock_delete.assert_called_once_with(invoice.id)
+    mock_delete.assert_called_once_with(invoice.id, "EXPIRED")
 
 
 def test_cleanup_skips_link_still_within_ttl(session, app):
