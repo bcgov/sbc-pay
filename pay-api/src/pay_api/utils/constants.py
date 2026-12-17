@@ -56,6 +56,8 @@ LEGISLATIVE_TIMEZONE = "America/Vancouver"
 DT_SHORT_FORMAT = "%Y-%m-%d"
 DT_FULL_FORMAT = "%Y-%m-%dT%H:%M:%S.%f%z"
 PAYMENT_DUE_DATE_FORMAT = "%B %-d, %Y"
+# For services that use pay-api models without setting UNPAID_INVOICE_CLEANUP_DAYS, e.g. pay-queue.
+UNPAID_INVOICE_CLEANUP_DAYS_DEFAULT = 14
 # PAYMENT queue statusCode for invoices deleted because their time ran out; the invoice itself is DELETED.
 PAYMENT_EVENT_EXPIRED = "EXPIRED"
 

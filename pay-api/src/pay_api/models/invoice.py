@@ -29,6 +29,7 @@ from sqlalchemy.orm import relationship
 
 from pay_api.models.applied_credits import AppliedCreditsSearchModel
 from pay_api.models.payment_line_item import PaymentLineItemSearchModel
+from pay_api.utils.constants import UNPAID_INVOICE_CLEANUP_DAYS_DEFAULT
 from pay_api.utils.enums import InvoiceReferenceStatus, InvoiceStatus, LineItemStatus, PaymentMethod, PaymentStatus
 
 from .audit import Audit, AuditSchema
@@ -45,7 +46,8 @@ def ob_overdue_date(start: datetime) -> datetime:
     """Return 23:59:59 Pacific on an OB invoice's due date (start + N days), as naive UTC."""
     start = start if start.tzinfo else start.replace(tzinfo=UTC)
     local_tz = pytz.timezone(current_app.config["LEGISLATIVE_TIMEZONE"])
-    due_date = start.astimezone(local_tz).date() + timedelta(days=current_app.config["UNPAID_INVOICE_CLEANUP_DAYS"])
+    days = current_app.config.get("UNPAID_INVOICE_CLEANUP_DAYS", UNPAID_INVOICE_CLEANUP_DAYS_DEFAULT)
+    due_date = start.astimezone(local_tz).date() + timedelta(days=days)
     overdue = local_tz.localize(datetime.combine(due_date, time(23, 59, 59)))
     return overdue.astimezone(UTC).replace(tzinfo=None)
 
