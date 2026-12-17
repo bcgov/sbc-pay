@@ -28,7 +28,7 @@ from pay_api.utils.auth import jwt as _jwt
 from pay_api.utils.constants import EDIT_ROLE, VIEW_ROLE
 from pay_api.utils.dataclasses import PurchaseHistorySearch
 from pay_api.utils.endpoints_enums import EndpointEnum
-from pay_api.utils.enums import CfsAccountStatus, ContentType, PaymentMethod, Role, RolePattern, Scope
+from pay_api.utils.enums import CfsAccountStatus, ContentType, Role, RolePattern, Scope
 from pay_api.utils.errors import Error
 from pay_api.utils.product_auth_util import ProductAuthUtil
 from pay_api.utils.user_context import UserContext, user_context
@@ -46,22 +46,13 @@ def post_account():
     request_json = request.get_json()
     current_app.logger.debug(request_json)
 
-    # Check if sandbox request is authorized.
-    is_sandbox = current_app.config.get("ENVIRONMENT_NAME") == "sandbox"
-    if is_sandbox and request_json.get("paymentInfo", {}).get("methodOfPayment", []) in [
-        PaymentMethod.ONLINE_BANKING.value,
-        PaymentMethod.DIRECT_PAY.value,
-    ]:
-        current_app.logger.info('Overriding methodOfPayment to "PAD" for sandbox request')
-        request_json["paymentInfo"]["methodOfPayment"] = PaymentMethod.PAD.value
-
     # Validate the input request
     valid_format, errors = schema_utils.validate(request_json, "account_info")
 
     if not valid_format:
         return error_to_response(Error.INVALID_REQUEST, invalid_params=schema_utils.serialize(errors))
     try:
-        response = PaymentAccountService.create(request_json, is_sandbox)
+        response = PaymentAccountService.create(request_json)
         status = (
             HTTPStatus.ACCEPTED
             if response.cfs_account_id and response.cfs_account_status == CfsAccountStatus.PENDING.value
