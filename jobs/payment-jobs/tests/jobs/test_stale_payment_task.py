@@ -133,7 +133,8 @@ def test_delete_marked_payments_direct_pay(session, connector_scenario, expected
     factory_invoice_reference(invoice_id=invoice.id, invoice_number=invoice_number)
 
     if connector_scenario != "no_transaction":
-        # PAYBC is only checked once a transaction (payment URL) was issued.
+        # PAYBC is only checked once a transaction (payment URL) was issued. FAILED (e.g. card declined) so
+        # _update_active_transactions, which refreshes CREATED ones, doesn't call PAYBC first.
         payment = factory_payment(
             payment_system_code="PAYBC",
             payment_method_code=PaymentMethod.DIRECT_PAY.value,
@@ -141,7 +142,7 @@ def test_delete_marked_payments_direct_pay(session, connector_scenario, expected
             invoice_number=invoice_number,
             payment_account_id=account.id,
         )
-        PaymentTransactionModel(payment_id=payment.id, status_code=TransactionStatus.CREATED.value).save()
+        PaymentTransactionModel(payment_id=payment.id, status_code=TransactionStatus.FAILED.value).save()
 
     if connector_scenario == "connector_down":
         mock_side_effect = HTTPError("502 Server Error")
