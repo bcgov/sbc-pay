@@ -33,6 +33,7 @@ from pay_api.services.internal_pay_service import InternalPayService
 from pay_api.services.payment_account import PaymentAccount as PaymentAccountService
 from pay_api.services.payment_line_item import PaymentLineItem
 from pay_api.services.payment_service import PaymentService
+from pay_api.utils.constants import ALL_ALLOWED_ROLES, EDIT_ROLE
 from pay_api.utils.enums import InvoiceStatus, PaymentMethod, PaymentStatus, RoutingSlipStatus
 from pay_api.utils.errors import Error
 from tests.utilities.base_test import (
@@ -331,30 +332,11 @@ def test_create_online_banking_payment(session, public_user_mock):
     assert payment_response.get("status_code") == PaymentStatus.CREATED.value
 
 
-def test_patch_online_banking_payment_to_direct_pay(session, public_user_mock):
-    """Assert that the payment records are created."""
-    factory_payment_account(payment_method_code=PaymentMethod.ONLINE_BANKING.value).save()
-
-    payment_response = PaymentService.create_invoice(
-        get_payment_request_with_service_fees(business_identifier="CP0002000"),
-        get_auth_premium_user(),
-    )
-    assert payment_response is not None
-    assert payment_response.get("payment_method") == PaymentMethod.ONLINE_BANKING.value
-    assert payment_response.get("status_code") == PaymentStatus.CREATED.value
-
-    invoice_id = payment_response.get("id")
-
-    request = {"paymentInfo": {"methodOfPayment": PaymentMethod.CC.value}}
-
-    invoice_response = PaymentService.update_invoice(invoice_id, request)
-    assert invoice_response.get("payment_method") == PaymentMethod.DIRECT_PAY.value
-
-
 def test_patch_online_banking_payment_to_cc(session, public_user_mock):
     """Assert that the payment records are created."""
     payment_account = factory_payment_account(payment_method_code=PaymentMethod.ONLINE_BANKING.value).save()
     payment_account.save()
+    ob_cfs_id = CfsAccount.find_by_account_id(payment_account.id)[0].id
     # payment.save()
     payment_response = PaymentService.create_invoice(
         get_payment_request_with_service_fees(business_identifier="CP0002000"),
@@ -368,6 +350,110 @@ def test_patch_online_banking_payment_to_cc(session, public_user_mock):
 
     invoice_response = PaymentService.update_invoice(invoice_id, request)
     assert invoice_response.get("payment_method") == PaymentMethod.CC.value
+    # OB→CC with an existing CFS reference keeps the OB CFS account so PayBC can settle it.
+    assert Invoice.find_by_id(invoice_id).cfs_account_id == ob_cfs_id
+
+
+def _fresh_switchable_invoice(
+    payment_method: str = PaymentMethod.DIRECT_PAY.value,
+    status: str = InvoiceStatus.CREATED.value,
+):
+    account = factory_payment_account()
+    account.save()
+    invoice = factory_invoice(payment_account=account, payment_method_code=payment_method, status_code=status)
+    invoice.save()
+    return invoice
+
+
+def test_convert_noop_when_target_matches_current(session, public_user_mock):
+    """Same-method request returns without raising."""
+    invoice = _fresh_switchable_invoice(payment_method=PaymentMethod.DIRECT_PAY.value)
+    PaymentService._convert_invoice_payment_method(
+        invoice, {"paymentInfo": {"methodOfPayment": PaymentMethod.DIRECT_PAY.value}}
+    )
+
+
+def test_convert_rejects_when_status_not_created(session, public_user_mock):
+    """APPROVED (released PAD) can no longer be switched."""
+    invoice = _fresh_switchable_invoice(
+        payment_method=PaymentMethod.PAD.value,
+        status=InvoiceStatus.APPROVED.value,
+    )
+    with pytest.raises(BusinessException):
+        PaymentService._convert_invoice_payment_method(
+            invoice, {"paymentInfo": {"methodOfPayment": PaymentMethod.CC.value}}
+        )
+
+
+def test_convert_rejects_target_outside_allowlist(session, public_user_mock):
+    """Target method outside {CC, DIRECT_PAY, ONLINE_BANKING, PAD} is rejected."""
+    invoice = _fresh_switchable_invoice(payment_method=PaymentMethod.DIRECT_PAY.value)
+    with pytest.raises(BusinessException):
+        PaymentService._convert_invoice_payment_method(
+            invoice, {"paymentInfo": {"methodOfPayment": PaymentMethod.EFT.value}}
+        )
+
+
+def test_convert_to_eft_when_payment_account_is_eft(session, public_user_mock):
+    """A CREATED invoice can be switched to EFT when the linked payment account's method is EFT."""
+    account = factory_payment_account(payment_method_code=PaymentMethod.EFT.value).save()
+    invoice = factory_invoice(
+        payment_account=account,
+        payment_method_code=PaymentMethod.DIRECT_PAY.value,
+        status_code=InvoiceStatus.CREATED.value,
+    ).save()
+    with patch("pay_api.services.base_payment_system.PaymentSystemService.release_payment_or_reversal") as release:
+        PaymentService._convert_invoice_payment_method(
+            invoice, {"paymentInfo": {"methodOfPayment": PaymentMethod.EFT.value}}
+        )
+    release.assert_called_once()
+    updated = Invoice.find_by_id(invoice.id)
+    assert updated.payment_method_code == PaymentMethod.EFT.value
+    assert updated.invoice_status_code == InvoiceStatus.APPROVED.value
+
+
+def test_convert_rejects_other_method_when_payment_account_is_eft(session, public_user_mock):
+    """An EFT payment account can't switch an invoice to any other payment method."""
+    account = factory_payment_account(payment_method_code=PaymentMethod.EFT.value).save()
+    invoice = factory_invoice(
+        payment_account=account,
+        payment_method_code=PaymentMethod.DIRECT_PAY.value,
+        status_code=InvoiceStatus.CREATED.value,
+    ).save()
+    with pytest.raises(BusinessException):
+        PaymentService._convert_invoice_payment_method(
+            invoice, {"paymentInfo": {"methodOfPayment": PaymentMethod.CC.value}}
+        )
+
+
+def test_convert_rejects_pad_when_payment_account_is_not_pad(session, public_user_mock):
+    """PAD is only a valid target when the payment account's method is PAD."""
+    account = factory_payment_account(payment_method_code=PaymentMethod.DIRECT_PAY.value).save()
+    invoice = factory_invoice(
+        payment_account=account,
+        payment_method_code=PaymentMethod.DIRECT_PAY.value,
+        status_code=InvoiceStatus.CREATED.value,
+    ).save()
+    with pytest.raises(BusinessException):
+        PaymentService._convert_invoice_payment_method(
+            invoice, {"paymentInfo": {"methodOfPayment": PaymentMethod.PAD.value}}
+        )
+
+
+def test_convert_rejects_source_outside_allowlist(session, public_user_mock):
+    """Source method outside the allowlist is rejected regardless of target."""
+    invoice = _fresh_switchable_invoice(payment_method=PaymentMethod.EFT.value)
+    with pytest.raises(BusinessException):
+        PaymentService._convert_invoice_payment_method(
+            invoice, {"paymentInfo": {"methodOfPayment": PaymentMethod.CC.value}}
+        )
+
+
+def test_convert_rejects_missing_payment_method_in_payload(session, public_user_mock):
+    """Empty paymentInfo → INVALID_REQUEST before any status/method check."""
+    invoice = _fresh_switchable_invoice()
+    with pytest.raises(BusinessException):
+        PaymentService._convert_invoice_payment_method(invoice, {"paymentInfo": {}})
 
 
 def test_create_eft_payment(session, public_user_mock):
@@ -536,3 +622,136 @@ def test_calculate_gst_invoice_versus_pli(session, public_user_mock):
                 line_item.total + line_item.service_fees + line_item.statutory_fees_gst + line_item.service_fees_gst
                 == expected_total
             )
+
+
+def test_patch_invoice_excludes_linking_key(session, public_user_mock, monkeypatch):
+    """Assert update_invoice (PATCH) never takes the linking-key/business-identifier auth branch."""
+    payment_account = factory_payment_account(
+        auth_account_id="VENDOR_777", payment_method_code=PaymentMethod.ONLINE_BANKING.value
+    )
+    payment_account.save()
+    ob_cfs = CfsAccount.find_by_account_id(payment_account.id)[0]
+    invoice = factory_invoice(
+        payment_account=payment_account,
+        business_identifier="CP0001234",
+        payment_method_code=PaymentMethod.ONLINE_BANKING.value,
+        cfs_account_id=ob_cfs.id,
+    )
+    invoice.save()
+    factory_invoice_reference(invoice.id).save()
+
+    monkeypatch.setattr("pay_api.utils.user_context.get_account_linking_key", lambda: "test-linking-key")
+
+    with patch("pay_api.services.invoice.check_auth", return_value={"roles": [EDIT_ROLE]}) as mock_check_auth:
+        response = PaymentService.update_invoice(
+            invoice.id, {"paymentInfo": {"methodOfPayment": PaymentMethod.CC.value}}
+        )
+
+    assert response.get("payment_method") == PaymentMethod.CC.value
+    # OB→CC with an existing CFS reference keeps the OB CFS account so PayBC can settle it.
+    assert Invoice.find_by_id(invoice.id).cfs_account_id == ob_cfs.id
+
+    mock_check_auth.assert_called_once()
+    called_args, called_kwargs = mock_check_auth.call_args
+    assert called_args[0] == "CP0001234"
+    assert called_kwargs.get("account_id") == "VENDOR_777"
+    assert called_kwargs.get("one_of_roles") == ALL_ALLOWED_ROLES
+    assert called_kwargs.get("allow_linking_key") in (None, False)
+
+
+def test_accept_delete_excludes_linking_key(session, public_user_mock, monkeypatch):
+    """Assert accept_delete (DELETE) never takes the linking-key/business-identifier auth branch."""
+    payment_account = factory_payment_account(auth_account_id="VENDOR_777")
+    payment_account.save()
+    invoice = factory_invoice(
+        payment_account=payment_account,
+        business_identifier="CP0001234",
+        payment_method_code=PaymentMethod.PAD.value,
+    )
+    invoice.save()
+
+    monkeypatch.setattr("pay_api.utils.user_context.get_account_linking_key", lambda: "test-linking-key")
+
+    with (
+        patch("pay_api.services.payment_service.Thread") as mock_thread,
+        patch("pay_api.services.invoice.check_auth", return_value={"roles": [EDIT_ROLE]}) as mock_check_auth,
+    ):
+        PaymentService.accept_delete(invoice.id)
+
+    mock_thread.assert_called_once()
+
+    mock_check_auth.assert_called_once()
+    called_args, called_kwargs = mock_check_auth.call_args
+    assert called_args[0] == "CP0001234"
+    assert called_kwargs.get("account_id") == "VENDOR_777"
+    assert called_kwargs.get("one_of_roles") == [EDIT_ROLE]
+    assert called_kwargs.get("allow_linking_key") in (None, False)
+
+
+def _ob_invoice_in_cas(cfs_account_id=True):
+    account = factory_payment_account(payment_method_code=PaymentMethod.ONLINE_BANKING.value)
+    account.save()
+    cfs_account = CfsAccount.find_effective_by_payment_method(account.id, PaymentMethod.ONLINE_BANKING.value)
+    invoice = factory_invoice(
+        payment_account=account,
+        payment_method_code=PaymentMethod.ONLINE_BANKING.value,
+        status_code=InvoiceStatus.SETTLEMENT_SCHEDULED.value,
+        total=50,
+        cfs_account_id=cfs_account.id if cfs_account_id else None,
+    )
+    invoice.save()
+    factory_invoice_reference(invoice.id, invoice_number=f"REG{invoice.id}").save()
+    return invoice
+
+
+def test_switch_to_direct_pay_noop_for_direct_pay(session):
+    """A DIRECT_PAY invoice is left alone."""
+    invoice = _fresh_switchable_invoice(payment_method=PaymentMethod.DIRECT_PAY.value)
+
+    with patch("pay_api.services.payment_service.CFSService.get_invoice") as mock_get:
+        PaymentService.switch_to_direct_pay(invoice.id)
+
+    mock_get.assert_not_called()
+    assert Invoice.find_by_id(invoice.id).payment_method_code == PaymentMethod.DIRECT_PAY.value
+
+
+@pytest.mark.parametrize("payment_method", [PaymentMethod.PAD.value, PaymentMethod.EFT.value])
+def test_switch_to_direct_pay_rejects_unsupported_method(session, payment_method):
+    """Only OB and CC invoices can be converted."""
+    invoice = _fresh_switchable_invoice(payment_method=payment_method)
+
+    with pytest.raises(BusinessException) as excinfo:
+        PaymentService.switch_to_direct_pay(invoice.id)
+    assert excinfo.value.code == Error.INVALID_PAYMENT_METHOD.code
+
+
+def test_switch_to_direct_pay_refuses_without_cfs_account(session):
+    """An invoice reference with no CFS account to check against is never reversed."""
+    invoice = _ob_invoice_in_cas(cfs_account_id=False)
+
+    with (
+        patch("pay_api.services.payment_service.CFSService.get_invoice") as mock_get,
+        patch("pay_api.services.cfs_service.CFSService.reverse_invoice") as mock_reverse,
+        pytest.raises(BusinessException) as excinfo,
+    ):
+        PaymentService.switch_to_direct_pay(invoice.id)
+
+    assert excinfo.value.code == Error.CFS_INVOICE_BALANCE_MISMATCH.code
+    mock_get.assert_not_called()
+    mock_reverse.assert_not_called()
+
+
+def test_switch_to_direct_pay_refuses_when_cas_has_no_amount_due(session):
+    """A CAS response without amount_due is treated as a mismatch."""
+    invoice = _ob_invoice_in_cas()
+
+    with (
+        patch("pay_api.services.payment_service.CFSService.get_invoice", return_value={}),
+        patch("pay_api.services.cfs_service.CFSService.reverse_invoice") as mock_reverse,
+        pytest.raises(BusinessException) as excinfo,
+    ):
+        PaymentService.switch_to_direct_pay(invoice.id)
+
+    assert excinfo.value.code == Error.CFS_INVOICE_BALANCE_MISMATCH.code
+    mock_reverse.assert_not_called()
+    assert Invoice.find_by_id(invoice.id).payment_method_code == PaymentMethod.ONLINE_BANKING.value

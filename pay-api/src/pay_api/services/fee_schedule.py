@@ -31,10 +31,11 @@ from pay_api.models import FeeCode as FeeCodeModel
 from pay_api.models import FeeDetailsSchema, FeeScheduleSchema, db
 from pay_api.models import FeeSchedule as FeeScheduleModel
 from pay_api.models import FilingType as FilingTypeModel
+from pay_api.models import PaymentAccount as PaymentAccountModel
 from pay_api.models import TaxRate as TaxRateModel
 from pay_api.utils.cache import cache
 from pay_api.utils.constants import TAX_CLASSIFICATION_GST
-from pay_api.utils.enums import Role
+from pay_api.utils.enums import PaymentMethod, Role
 from pay_api.utils.errors import Error
 from pay_api.utils.user_context import UserContext, user_context
 
@@ -63,6 +64,7 @@ class FeeSchedule:  # pylint: disable=too-many-public-methods, too-many-instance
         self._variable: bool = False
         self._service_fees_gst_added: bool = False
         self._statutory_fees_gst_added: bool = False
+        self._exempt_gst: bool = False
 
     @property
     def _dao(self):
@@ -231,7 +233,7 @@ class FeeSchedule:  # pylint: disable=too-many-public-methods, too-many-instance
     @property
     def service_fees_gst(self):
         """Return the GST amount calculated."""
-        if self._service_fees_gst_added:
+        if self._service_fees_gst_added and not self._exempt_gst:
             gst_rate = TaxRateModel.get_gst_effective_rate(datetime.now(tz=UTC))
             return round(self.service_fees * gst_rate, 2)
         return 0
@@ -239,7 +241,7 @@ class FeeSchedule:  # pylint: disable=too-many-public-methods, too-many-instance
     @property
     def statutory_fees_gst(self):
         """Return the GST amount calculated."""
-        if self._statutory_fees_gst_added:
+        if self._statutory_fees_gst_added and not self._exempt_gst:
             gst_rate = TaxRateModel.get_gst_effective_rate(datetime.now(tz=UTC))
             return round(self.total_excluding_service_fees * gst_rate, 2)
         return 0
@@ -300,6 +302,30 @@ class FeeSchedule:  # pylint: disable=too-many-public-methods, too-many-instance
         self._dao.statutory_fees_gst_added = value
 
     @property
+    def exempt_gst(self):
+        """Return whether GST is exempt for this calculation."""
+        return self._exempt_gst
+
+    @exempt_gst.setter
+    def exempt_gst(self, value: bool):
+        """Exempt this calculation from GST, regardless of the schedule's GST flags.
+
+        e.g. GOVM Accounts
+        """
+        self._exempt_gst = value
+
+    @staticmethod
+    def is_gst_exempt(payment_account: PaymentAccountModel) -> bool:
+        """Return True if the payment account is exempt from GST."""
+        return payment_account.payment_method in {PaymentMethod.EJV.value}
+
+    @staticmethod
+    def is_gst_exempt_for_auth_account(auth_account_id: str) -> bool:
+        """Return True when the payment account for the auth account is exempt from GST."""
+        payment_account = PaymentAccountModel.find_by_auth_account_id(auth_account_id)
+        return payment_account is not None and FeeSchedule.is_gst_exempt(payment_account)
+
+    @property
     def variable(self) -> bool:
         """Return the service_fee_code."""
         return self._variable
@@ -351,6 +377,7 @@ class FeeSchedule:  # pylint: disable=too-many-public-methods, too-many-instance
         fee_schedule = FeeSchedule()
         fee_schedule._dao = fee_schedule_dao  # pylint: disable=protected-access
         fee_schedule.quantity = kwargs.get("quantity")
+        fee_schedule.exempt_gst = kwargs.get("exempt_gst", False)
 
         # Find fee overrides for account.
         account_fee = AccountFeeModel.find_by_auth_account_id_and_corp_type(user.account_id, corp_type)
@@ -426,7 +453,6 @@ class FeeSchedule:  # pylint: disable=too-many-public-methods, too-many-instance
         if (
             not user.is_staff()
             and not (user.is_system() and Role.EXCLUDE_SERVICE_FEES.value in user.roles)
-            and fee_schedule_model.fee.amount > 0
             and fee_schedule_model.service_fee
         ):
             service_fee = (account_fee.service_fee if account_fee else None) or fee_schedule_model.service_fee

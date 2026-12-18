@@ -25,6 +25,7 @@ from unittest.mock import patch
 import pytest
 from faker import Faker
 from requests.exceptions import ConnectionError
+from sbc_common_components.utils.enums import QueueMessageTypes
 
 from pay_api.exceptions import ServiceUnavailableException
 from pay_api.models.cfs_account import CfsAccount as CfsAccountModel
@@ -43,6 +44,7 @@ from pay_api.utils.enums import (
     LineItemStatus,
     PaymentMethod,
     PaymentStatus,
+    Product,
     QueueSources,
     RefundsPartialType,
     RefundStatus,
@@ -60,6 +62,7 @@ from tests.utilities.base_test import (
     factory_fee_schedule_model,
     factory_filing_type_model,
     factory_invoice,
+    factory_payment_account,
     factory_payment_line_item,
     factory_refunds_partial,
     get_auth_basic_user,
@@ -874,6 +877,33 @@ def test_update_pad_account_when_cfs_up(session, client, jwt, app):
     assert rv.status_code == 200
 
 
+def test_pad_restricted_account_update(session, client, jwt, app):
+    """Assert PAD bank-detail updates are rejected while PAD is restricted."""
+    token = jwt.create_jwt(get_claims(role=Role.SYSTEM.value), token_header)
+    headers = {"Authorization": f"Bearer {token}", "content-type": "application/json"}
+    rv = client.post(
+        "/api/v1/accounts",
+        data=json.dumps(get_unlinked_pad_account_payload()),
+        headers=headers,
+    )
+    auth_account_id = rv.json.get("accountId")
+    activate_pad_account(auth_account_id)
+    pay_account = PaymentAccount.find_by_auth_account_id(auth_account_id)
+    pay_account.restrict_pad = True
+    pay_account.save()
+
+    rv = client.get(f"/api/v1/accounts/{auth_account_id}", headers=headers)
+    assert rv.json.get("restrictPad") is True
+
+    rv = client.put(
+        f"/api/v1/accounts/{auth_account_id}",
+        data=json.dumps(get_unlinked_pad_account_payload(bank_account="11111111")),
+        headers=headers,
+    )
+    assert rv.status_code == 422
+    assert rv.json.get("type") == "PAD_PAYMENT_METHOD_RESTRICTED"
+
+
 def test_switch_eft_account_when_cfs_up(session, client, jwt, app, admin_users_mock):
     """Assert that the payment records are created with 202."""
     token = jwt.create_jwt(get_claims(role=Role.SYSTEM.value), token_header)
@@ -935,6 +965,51 @@ def test_update_online_banking_account_when_cfs_up(session, client, jwt, app):
     )
 
     assert rv.status_code == 202
+
+
+def test_put_account_scope_cfs_account_returns_cfs_block_for_online_banking(session, client, jwt, app):
+    """Assert PUT /accounts/{id}?scope=cfs_account surfaces the OB cfsAccount block."""
+    token = jwt.create_jwt(get_claims(role=Role.SYSTEM.value), token_header)
+    headers = {"Authorization": f"Bearer {token}", "content-type": "application/json"}
+
+    # Start with a PAD account so the account default is PAD; scope=cfs_account must not change it.
+    pad_payload = get_linked_pad_account_payload()
+    client.post("/api/v1/accounts", data=json.dumps(pad_payload), headers=headers)
+    auth_account_id = pad_payload["accountId"]
+
+    rv = client.put(
+        f"/api/v1/accounts/{auth_account_id}?scope=cfs_account",
+        data=json.dumps(
+            {
+                "accountId": auth_account_id,
+                "accountName": "Test Account",
+                "paymentInfo": {"methodOfPayment": PaymentMethod.ONLINE_BANKING.value, "billable": True},
+                "contactInfo": {
+                    "addressLine1": "1000 Douglas Street",
+                    "city": "Victoria",
+                    "province": "BC",
+                    "postalCode": "V8V1V1",
+                    "country": "CA",
+                },
+            }
+        ),
+        headers=headers,
+    )
+
+    # Default payment_method stays PAD (scope=cfs_account contract).
+    assert rv.json.get("paymentMethod") == PaymentMethod.PAD.value
+
+    # Response surfaces the freshly-provisioned OB CFS block, not the PAD default.
+    cfs_block = rv.json.get("cfsAccount")
+    assert cfs_block is not None
+    assert cfs_block.get("paymentMethod") == PaymentMethod.ONLINE_BANKING.value
+    assert cfs_block.get("status") in (CfsAccountStatus.PENDING.value, CfsAccountStatus.ACTIVE.value)
+
+    # Resource picks 202 when the OB CFS lands as PENDING (the scoped-lookup path works).
+    if cfs_block.get("status") == CfsAccountStatus.PENDING.value:
+        assert rv.status_code == 202
+    else:
+        assert rv.status_code == 200
 
 
 def test_update_name(session, client, jwt, app):
@@ -1149,46 +1224,76 @@ def test_account_delete(session, client, jwt, app):
     assert rv.status_code == 204
 
 
+def _sandbox_pad_payload_without_bank():
+    payload = get_basic_account_payload(payment_method=PaymentMethod.PAD.value)
+    payload["accountId"] = 4321
+    return payload
+
+
 @pytest.mark.parametrize(
-    "test_name, pay_load, is_cfs_account_expected, expected_response_status, roles",
+    "test_name, pay_load, expected_payment_method, is_pad",
     [
-        (
-            "good-unlinked-pad",
-            get_unlinked_pad_account_payload(),
-            True,
-            201,
-            [Role.SYSTEM.value],
-        ),
-        (
-            "good-credit-card",
-            get_premium_account_payload(),
-            False,
-            201,
-            [Role.SYSTEM.value],
-        ),
+        ("pad-with-bank", get_unlinked_pad_account_payload(), PaymentMethod.PAD.value, True),
+        ("pad-without-bank", _sandbox_pad_payload_without_bank(), PaymentMethod.PAD.value, True),
+        ("direct-pay-not-flipped", get_basic_account_payload(), PaymentMethod.DIRECT_PAY.value, False),
+        ("drawdown", get_premium_account_payload(), PaymentMethod.DRAWDOWN.value, False),
     ],
 )
-def test_create_sandbox_accounts(
-    session,
-    client,
-    jwt,
-    app,
-    test_name,
-    pay_load,
-    is_cfs_account_expected,
-    expected_response_status,
-    roles,
-):
-    """Assert that the payment records are created with 202."""
+def test_create_sandbox_accounts(session, client, jwt, app, test_name, pay_load, expected_payment_method, is_pad):
+    """Assert sandbox keeps the requested payment method and activates PAD immediately, bank details optional."""
+    original_env = app.config.get("ENVIRONMENT_NAME")
     app.config["ENVIRONMENT_NAME"] = "sandbox"
-    token = jwt.create_jwt(get_claims(roles=roles), token_header)
-    headers = {"Authorization": f"Bearer {token}", "content-type": "application/json"}
-    rv = client.post("/api/v1/accounts", data=json.dumps(pay_load), headers=headers)
+    try:
+        token = jwt.create_jwt(get_claims(roles=[Role.SYSTEM.value]), token_header)
+        headers = {"Authorization": f"Bearer {token}", "content-type": "application/json"}
+        rv = client.post("/api/v1/accounts", data=json.dumps(pay_load), headers=headers)
+    finally:
+        app.config["ENVIRONMENT_NAME"] = original_env
 
-    app.config["ENVIRONMENT_NAME"] = "local"
-    assert rv.status_code == expected_response_status
-    if is_cfs_account_expected:
+    assert rv.status_code == 201
+    assert rv.json.get("paymentMethod") == expected_payment_method
+    if is_pad:
         assert rv.json["cfsAccount"]["status"] == CfsAccountStatus.ACTIVE.value
+
+
+def test_update_sandbox_pad_account(session, client, jwt, app):
+    """Assert sandbox PUT: PAD without bank details, copied PENDING_PAD_ACTIVATION, and bank change."""
+    original_env = app.config.get("ENVIRONMENT_NAME")
+    app.config["ENVIRONMENT_NAME"] = "sandbox"
+    try:
+        token = jwt.create_jwt(get_claims(roles=[Role.SYSTEM.value]), token_header)
+        headers = {"Authorization": f"Bearer {token}", "content-type": "application/json"}
+        payload = get_basic_account_payload()
+        payload["accountId"] = 4322
+        rv = client.post("/api/v1/accounts", data=json.dumps(payload), headers=headers)
+        assert rv.json.get("paymentMethod") == PaymentMethod.DIRECT_PAY.value
+        payment_account_id = rv.json.get("id")
+
+        # Switch to PAD without bank details: active immediately.
+        payload["paymentInfo"]["methodOfPayment"] = PaymentMethod.PAD.value
+        rv = client.put("/api/v1/accounts/4322", data=json.dumps(payload), headers=headers)
+        assert rv.json.get("paymentMethod") == PaymentMethod.PAD.value
+        assert rv.json["cfsAccount"]["status"] == CfsAccountStatus.ACTIVE.value
+
+        # Prod copy taken during the 3-day wait gets activated on PUT.
+        cfs_account = CfsAccountModel.find_effective_by_payment_method(payment_account_id, PaymentMethod.PAD.value)
+        cfs_account.status = CfsAccountStatus.PENDING_PAD_ACTIVATION.value
+        cfs_account.save()
+        rv = client.put("/api/v1/accounts/4322", data=json.dumps(payload), headers=headers)
+        assert rv.json["cfsAccount"]["status"] == CfsAccountStatus.ACTIVE.value
+
+        # Bank change leaves exactly one effective PAD record.
+        payload["paymentInfo"].update(
+            {"bankInstitutionNumber": "002", "bankTransitNumber": "11111", "bankAccountNumber": "9999999999"}
+        )
+        client.put("/api/v1/accounts/4322", data=json.dumps(payload), headers=headers)
+    finally:
+        app.config["ENVIRONMENT_NAME"] = original_env
+
+    effective = CfsAccountModel.find_effective_by_payment_method(payment_account_id, PaymentMethod.PAD.value)
+    assert effective.id != cfs_account.id
+    assert effective.status == CfsAccountStatus.ACTIVE.value
+    assert effective.bank_number == "002"
 
 
 def test_search_eft_accounts(session, client, jwt, app, admin_users_mock):
@@ -2126,3 +2231,100 @@ def test_credit_payment_method_edge_cases(session, client, jwt, app):
     )
 
     assert rv.status_code == 400
+
+
+def _system_headers(jwt):
+    token = jwt.create_jwt(get_claims(role=Role.SYSTEM.value), token_header)
+    return {"Authorization": f"Bearer {token}", "content-type": "application/json"}
+
+
+def test_account_notification_queues_email(session, client, jwt, app):
+    """Assert a whitelisted notification is queued, passing through only its allowed data keys."""
+    factory_payment_account(payment_method_code=PaymentMethod.DIRECT_PAY.value, auth_account_id="35032").save()
+
+    with patch("pay_api.services.payment_account.gcp_queue_publisher.publish_to_queue") as mock_publish:
+        rv = client.post(
+            "/api/v1/accounts/35032/email-notifications",
+            data=json.dumps(
+                {
+                    "notificationType": QueueMessageTypes.ONLINE_BANKING_REMOVED.name,
+                    "data": {
+                        "productCode": Product.STRR.value,
+                        "emailAddresses": "someone@example.com",
+                    },
+                }
+            ),
+            headers=_system_headers(jwt),
+        )
+
+    assert rv.status_code == 202
+    mock_publish.assert_called_once()
+    message = mock_publish.call_args.args[0]
+    assert message.message_type == QueueMessageTypes.ONLINE_BANKING_REMOVED.value
+    assert message.payload["accountId"] == "35032"
+    assert message.payload["productCode"] == Product.STRR.value
+    assert "emailAddresses" not in message.payload
+
+
+def test_account_notification_refuses_wrong_payment_method(session, client, jwt, app):
+    """Assert nothing is queued while the account is not yet on the required payment method."""
+    factory_payment_account(payment_method_code=PaymentMethod.ONLINE_BANKING.value, auth_account_id="35033").save()
+
+    with patch("pay_api.services.payment_account.gcp_queue_publisher.publish_to_queue") as mock_publish:
+        rv = client.post(
+            "/api/v1/accounts/35033/email-notifications",
+            data=json.dumps({"notificationType": QueueMessageTypes.ONLINE_BANKING_REMOVED.name}),
+            headers=_system_headers(jwt),
+        )
+
+    assert rv.status_code == 400
+    mock_publish.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"notificationType": "NOT_A_TYPE"},
+        {"notificationType": QueueMessageTypes.NSF_LOCK_ACCOUNT.name},
+        {"notificationType": ["ONLINE_BANKING_REMOVED"]},
+        {"notificationType": QueueMessageTypes.ONLINE_BANKING_REMOVED.name, "data": ["productCode"]},
+    ],
+)
+def test_account_notification_rejects_bad_request(session, client, jwt, app, body):
+    """Assert unknown or non-whitelisted types and malformed data are rejected without queuing."""
+    factory_payment_account(payment_method_code=PaymentMethod.DIRECT_PAY.value, auth_account_id="35035").save()
+
+    with patch("pay_api.services.payment_account.gcp_queue_publisher.publish_to_queue") as mock_publish:
+        rv = client.post(
+            "/api/v1/accounts/35035/email-notifications", data=json.dumps(body), headers=_system_headers(jwt)
+        )
+
+    assert rv.status_code == 400
+    mock_publish.assert_not_called()
+
+
+def test_account_notification_unknown_account(session, client, jwt, app):
+    """Assert an unknown account is rejected."""
+    rv = client.post(
+        "/api/v1/accounts/999999/email-notifications",
+        data=json.dumps({"notificationType": QueueMessageTypes.ONLINE_BANKING_REMOVED.name}),
+        headers=_system_headers(jwt),
+    )
+
+    assert rv.status_code == 400
+
+
+def test_account_notification_requires_system(session, client, jwt, app):
+    """Assert a non-system caller can't send it."""
+    factory_payment_account(payment_method_code=PaymentMethod.DIRECT_PAY.value, auth_account_id="35034").save()
+    token = jwt.create_jwt(get_claims(role=Role.STAFF.value), token_header)
+    headers = {"Authorization": f"Bearer {token}", "content-type": "application/json"}
+
+    rv = client.post(
+        "/api/v1/accounts/35034/email-notifications",
+        data=json.dumps({"notificationType": QueueMessageTypes.ONLINE_BANKING_REMOVED.name}),
+        headers=headers,
+    )
+
+    assert rv.status_code == 401

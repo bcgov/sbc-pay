@@ -31,6 +31,7 @@ from pay_api.models import Invoice as InvoiceModel
 from pay_api.models import Payment as PaymentModel
 from pay_api.models import PaymentAccount as PaymentAccountModel
 from pay_api.models import RoutingSlip as RoutingSlipModel
+from pay_api.models import RoutingSlipEvent as RoutingSlipEventModel
 from pay_api.models import RoutingSlipSchema, db
 from pay_api.models.search.invoice_composite_model import (
     InvoiceCompositeModel,
@@ -52,6 +53,7 @@ from pay_api.utils.enums import (
     PaymentStatus,
     PaymentSystem,
     Role,
+    RoutingSlipEventType,
     RoutingSlipStatus,
 )
 from pay_api.utils.errors import Error
@@ -90,6 +92,7 @@ class RoutingSlip:
                     RoutingSlipModel.routing_slip_date,
                     RoutingSlipModel.remaining_amount,
                     RoutingSlipModel.total,
+                    RoutingSlipModel.updated_on,
                 ),
                 contains_eager(RoutingSlipModel.payments).load_only(
                     PaymentModel.cheque_receipt_number,
@@ -127,7 +130,11 @@ class RoutingSlip:
         if remaining_amount := search_filter.get("remainingAmount", None):
             query = query.filter(RoutingSlipModel.remaining_amount == cast(remaining_amount.replace("$", ""), Numeric))
 
-        query = cls._add_date_filter(query, search_filter)
+        # If the dateFilter/target is provided then filter on that column, else filter on routing_slip_date
+        # the target is used for routing slip daily reports to retrieve the routing slips created on a day
+        date_target = get_str_by_path(search_filter, "dateFilter/target") or "routing_slip_date"
+        query = cls._add_date_filter(query, search_filter, "dateFilter", date_target)
+        query = cls._add_date_filter(query, search_filter, "lastUpdatedDateFilter", "updated_on")
 
         if initiator := search_filter.get("initiator", None):
             # pylint: disable=no-member
@@ -185,6 +192,7 @@ class RoutingSlip:
                     "payments.payment_method_code",
                     "payments.payment_status_code",
                     "payment_account.payment_method",
+                    "updated_on",
                 )
             ).dump(routing_slips, many=True),
         }
@@ -192,14 +200,14 @@ class RoutingSlip:
         return data
 
     @classmethod
-    def _add_date_filter(cls, query, search_filter):
+    def _add_date_filter(cls, query, search_filter, filter_key: str, target_column: str):
         # Find start and end dates for folio search
         created_from: datetime = None
         created_to: datetime = None
 
-        if end_date := get_str_by_path(search_filter, "dateFilter/endDate"):
+        if end_date := get_str_by_path(search_filter, f"{filter_key}/endDate"):
             created_to = datetime.strptime(end_date, DT_SHORT_FORMAT)
-        if start_date := get_str_by_path(search_filter, "dateFilter/startDate"):
+        if start_date := get_str_by_path(search_filter, f"{filter_key}/startDate"):
             created_from = datetime.strptime(start_date, DT_SHORT_FORMAT)
         # if passed in details
         if created_to and created_from:
@@ -210,11 +218,7 @@ class RoutingSlip:
             created_from = created_from.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(tz_local)
             created_to = created_to.replace(hour=23, minute=59, second=59, microsecond=999999).astimezone(tz_local)
 
-            # If the dateFilter/target is provided then filter on that column, else filter on routing_slip_date
-            target_date = getattr(
-                RoutingSlipModel,
-                get_str_by_path(search_filter, "dateFilter/target") or "routing_slip_date",
-            )
+            target_date = getattr(RoutingSlipModel, target_column)
 
             query = query.filter(
                 func.timezone(tz_name, func.timezone("UTC", target_date)).between(created_from, created_to)
@@ -506,8 +510,21 @@ class RoutingSlip:
 
         # transfer the amount to parent.
         # we keep the total amount as such and transfer only the remaining amount.
-        parent_routing_slip.remaining_amount += routing_slip.remaining_amount
+        moved_amount = routing_slip.remaining_amount
+        parent_routing_slip.remaining_amount += moved_amount
         routing_slip.remaining_amount = 0
+        RoutingSlipEventModel.record(
+            routing_slip,
+            RoutingSlipEventType.LINKED,
+            amount=-moved_amount,
+            comment=f"Linked to routing slip {parent_routing_slip.number}",
+        )
+        RoutingSlipEventModel.record(
+            parent_routing_slip,
+            RoutingSlipEventType.LINKED,
+            amount=moved_amount,
+            comment=f"Routing slip {routing_slip.number} linked to this routing slip",
+        )
 
         routing_slip.commit()
         return cls.find_by_number(rs_number)
@@ -554,6 +571,10 @@ class RoutingSlip:
                 correction_total, comment = cls._calculate_correction_and_comment(rs_number, request_json)
                 routing_slip.total += correction_total
                 routing_slip.remaining_amount += correction_total
+                # Carry the amount here: the comment flush below would otherwise record it as a separate BALANCE_CHANGE.
+                RoutingSlipEventModel.record(
+                    routing_slip, RoutingSlipEventType.COMMENT, amount=correction_total, comment=comment
+                )
                 CommentModel(comment=comment, routing_slip_number=rs_number).flush()
                 # Set the routing slip status back to ACTIVE or COMPLETE, if it isn't created in CFS yet.
                 cfs_account = CfsAccountModel.find_effective_by_payment_method(

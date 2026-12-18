@@ -179,6 +179,11 @@ PaymentMethod.Order = [
     PaymentMethod.EJV,
 ]
 
+# Methods where the user must complete payment outside the API (drives isPaymentActionRequired).
+PaymentMethod.ActionRequired = frozenset(
+    {PaymentMethod.DIRECT_PAY.value, PaymentMethod.CC.value, PaymentMethod.ONLINE_BANKING.value}
+)
+
 
 class StatementTitles(Enum):
     """Statement Titles by Payment Method."""
@@ -229,6 +234,7 @@ class Role(Enum):
     VIEW_STATEMENT_SETTINGS = "view_statement_settings"
     VIEW_ACCOUNT_TRANSACTIONS = "view_account_transactions"
     API_USER = "api_user"
+    CREATE_EXPRESS_CHECKOUT_INVOICE = "create_express_checkout_invoice"
     CSO_REFUNDS = "cso_refunds"
     # General role for security check, used with RolePattern.PRODUCT_VIEW_TRANSACTION to determine allowed products
     PRODUCT_REFUND_VIEWER = "product_refund_viewer"
@@ -372,6 +378,23 @@ class ChequeRefundStatus(Enum):
     PROCESSING = "PROCESSING"
     PROCESSED = "PROCESSED"
     CHEQUE_UNDELIVERABLE = "CHEQUE_UNDELIVERABLE"
+
+
+class RoutingSlipEventType(Enum):
+    """Types of routing slip events."""
+
+    CREATED = "CREATED"
+    STATUS_CHANGE = "STATUS_CHANGE"
+    REFUND_STATUS_CHANGE = "REFUND_STATUS_CHANGE"
+    TRANSACTION_ADDED = "TRANSACTION_ADDED"
+    TRANSACTION_REFUNDED = "TRANSACTION_REFUNDED"
+    LINKED = "LINKED"
+    # A job moved the balance without a status change. The specific types say why when it's known.
+    BALANCE_CHANGE = "BALANCE_CHANGE"
+    REFUND_PROCESSED = "REFUND_PROCESSED"
+    WRITE_OFF_PROCESSED = "WRITE_OFF_PROCESSED"
+    VOID_PROCESSED = "VOID_PROCESSED"
+    COMMENT = "COMMENT"
 
 
 class RoutingSlipCustomStatus(Enum):
@@ -608,3 +631,9 @@ class ActivityAction(Enum):
     EFT_OVERDUE_UNLOCK = "EFT_OVERDUE_UNLOCK"
     PAYMENT_METHOD_CHANGE = "PAYMENT_METHOD_CHANGE"
     PAYMENT_INFO_CHANGE = "PAYMENT_INFO_CHANGE"
+
+
+class Scope(Enum):
+    """Scope paramater passed on payment account update."""
+
+    CFS_ACCOUNT = "cfs_account"

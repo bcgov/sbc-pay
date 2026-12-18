@@ -26,8 +26,10 @@ from pay_api.factory.payment_system_factory import PaymentSystemFactory
 from pay_api.models import CfsAccount as CfsAccountModel
 from pay_api.models import PaymentAccount as PaymentAccountModel
 from pay_api.models.receipt import Receipt
+from pay_api.services.cfs_service import CFSService
 from pay_api.services.code import Code as CodeService
 from pay_api.services.direct_sale_service import STATUS_PAID, DirectSaleService
+from pay_api.services.email_service import send_receipt_notification
 from pay_api.utils.constants import EDIT_ROLE
 from pay_api.utils.enums import (
     InvoiceReferenceStatus,
@@ -39,7 +41,7 @@ from pay_api.utils.enums import (
 )
 from pay_api.utils.errors import Error
 from pay_api.utils.user_context import UserContext, user_context
-from pay_api.utils.util import generate_transaction_number, get_str_by_path
+from pay_api.utils.util import generate_transaction_number, get_str_by_path, is_valid_redirect_url
 
 from .base_payment_system import PaymentSystemService  # noqa: TC001
 from .fee_schedule import FeeSchedule
@@ -48,7 +50,19 @@ from .invoice_reference import InvoiceReference
 from .payment import Payment
 from .payment_account import PaymentAccount
 from .payment_line_item import PaymentLineItem
+from .payment_link import PaymentLinkService
 from .payment_transaction import PaymentTransaction
+
+_SWITCHABLE_METHODS = frozenset(
+    {
+        PaymentMethod.CC.value,
+        PaymentMethod.DIRECT_PAY.value,
+        PaymentMethod.ONLINE_BANKING.value,
+        PaymentMethod.PAD.value,
+    }
+)
+# Only allowed as a switch target when the payment account itself uses the method.
+_ACCOUNT_BOUND_METHODS = frozenset({PaymentMethod.EFT.value, PaymentMethod.PAD.value})
 
 
 class PaymentService:  # pylint: disable=too-few-public-methods
@@ -87,7 +101,8 @@ class PaymentService:  # pylint: disable=too-few-public-methods
         initial_payment_method = _get_payment_method(payment_request, payment_account)
         bcol_account = cls._get_bcol_account(account_info, payment_account)
 
-        fees = _calculate_fees(corp_type, filing_info)
+        # Exempt GST on EJV (GOVM Accounts)
+        fees = _calculate_fees(corp_type, filing_info, exempt_gst=FeeSchedule.is_gst_exempt(payment_account._dao))
 
         # Create payment system instance from factory
         pay_service: PaymentSystemService = PaymentSystemFactory.create(
@@ -101,11 +116,9 @@ class PaymentService:  # pylint: disable=too-few-public-methods
         if not CodeService.is_payment_method_valid_for_corp_type(corp_type, payment_method_code):
             raise BusinessException(Error.INVALID_PAYMENT_METHOD)
         user: UserContext = kwargs["user"]
-        if user.is_api_user() and (
-            not current_app.config.get("ENVIRONMENT_NAME") == "sandbox" and not user.is_system()
-        ):
-            if payment_method_code in [PaymentMethod.DIRECT_PAY.value, PaymentMethod.ONLINE_BANKING.value]:
-                raise BusinessException(Error.INVALID_PAYMENT_METHOD)
+        if user.is_api_user() and not user.is_system():
+            if payment_method_code in PaymentMethod.ActionRequired:
+                raise BusinessException(Error.INVALID_PAYMENT_METHOD_API_USER)
 
         current_app.logger.info(
             f"Creating Payment Request : "
@@ -177,6 +190,39 @@ class PaymentService:  # pylint: disable=too-few-public-methods
         return invoice.asdict(include_dynamic_fields=True)
 
     @classmethod
+    @user_context
+    def create_express_checkout_invoice(cls, payment_request: dict[str, Any], **kwargs) -> dict:
+        """Create an invoice via the express-checkout (partner service-account) flow.
+
+        Skips business-level authorization, routes to an adhoc PaymentAccount keyed by
+        the SA's client id, and requires the corp type to have express checkout enabled.
+        Returns the invoice DTO with `paymentUrl` merged in.
+        """
+        user: UserContext = kwargs["user"]
+        client_id = user.client_id
+        if not client_id:
+            raise BusinessException(Error.INVALID_REQUEST)
+
+        corp_type = get_str_by_path(payment_request, "businessInfo/corpType")
+        if not corp_type or not CodeService.is_express_checkout_enabled(corp_type):
+            raise BusinessException(Error.EXPRESS_CHECKOUT_NOT_ENABLED)
+
+        authorization = {
+            "account": {
+                "id": f"sa-{client_id}",
+                "paymentInfo": {"methodOfPayment": PaymentMethod.DIRECT_PAY.value},
+            }
+        }
+
+        email = payment_request.get("email")
+        return_url = payment_request.get("returnUrl")
+        if return_url and not is_valid_redirect_url(return_url):
+            raise BusinessException(Error.INVALID_REDIRECT_URI)
+
+        response = cls.create_invoice(payment_request, authorization)
+        return PaymentLinkService.attach_payment_link(response, email=email, return_url=return_url)
+
+    @classmethod
     def _handle_invoice(cls, invoice, invoice_reference, pay_service, skip_payment):
         """Handle invoice related operations."""
         # Note this flow is for DEV/TEST/SANDBOX ONLY.
@@ -195,6 +241,7 @@ class PaymentService:  # pylint: disable=too-few-public-methods
                 invoice_id=invoice_reference.invoice_id,
                 receipt_date=datetime.now(tz=UTC),
             ).save()
+            send_receipt_notification(invoice)
             Payment.create(
                 payment_method=pay_service.get_payment_method_code(),
                 payment_system=pay_service.get_payment_system_code(),
@@ -222,7 +269,8 @@ class PaymentService:  # pylint: disable=too-few-public-methods
             )
             payment_account = PaymentAccount.create(
                 {
-                    "accountId": get_str_by_path(authorization, "account/id"),
+                    "accountId": get_str_by_path(authorization, "account/paymentAccountId")
+                    or get_str_by_path(authorization, "account/id"),
                     "paymentInfo": {"methodOfPayment": payment_method},
                 }
             )
@@ -270,40 +318,139 @@ class PaymentService:  # pylint: disable=too-few-public-methods
                 raise NotImplementedError(f"Payment method {cfs_account.payment_method} invalid Online Banking only.")
         payment_account.save()
 
-    @classmethod
-    def _convert_invoice_to_credit_card(cls, invoice: Invoice, payment_request: tuple[dict[str, Any]]):
-        """Handle conversion of invoice to credit card payment method."""
-        payment_method = get_str_by_path(payment_request, "paymentInfo/methodOfPayment")
+    @staticmethod
+    def _validate_switch_allowed(current_method: str, new_method: str, payment_account: PaymentAccount):
+        """Raise if the invoice can't be switched from current_method to new_method for this payment account.
 
-        is_not_currently_on_ob = invoice.payment_method_code != PaymentMethod.ONLINE_BANKING.value
-        is_not_changing_to_cc = payment_method not in (
+        EFT and PAD can only be switched to when the account itself uses that method.
+        An EFT account is locked to EFT; PAD accounts can still switch to the other methods.
+        """
+        account_method = payment_account.payment_method
+        if new_method in _ACCOUNT_BOUND_METHODS and account_method != new_method:
+            raise BusinessException(Error.INVALID_PAYMENT_METHOD)
+        if account_method == PaymentMethod.EFT.value and new_method != PaymentMethod.EFT.value:
+            raise BusinessException(Error.INVALID_PAYMENT_METHOD)
+
+        if current_method not in _SWITCHABLE_METHODS or new_method not in _SWITCHABLE_METHODS | _ACCOUNT_BOUND_METHODS:
+            raise BusinessException(Error.INVALID_PAYMENT_METHOD)
+
+    @classmethod
+    def _convert_invoice_payment_method(
+        cls, invoice: Invoice, payment_request: tuple[dict[str, Any]], cancel_cfs_invoice: bool = False
+    ):
+        """Switch an unpaid invoice's payment method.
+
+        Allowed only while the invoice is still CREATED (no pay system has taken
+        ownership yet) and only between the user-selectable methods CC, DIRECT_PAY,
+        ONLINE_BANKING, PAD. EFT accounts are the exception: they can only switch to EFT.
+        APPROVED PAD invoices are already released to the settlement pipeline and must
+        not be switched here — auth-web's outstanding-balance flow uses CFS credit-memo
+        consolidation for that case instead.
+
+        For OB → CC/DIRECT_PAY with an existing active CFS reference, flip the method
+        flag and keep the CFS invoice — PayBC settles that same CFS invoice via CC.
+        For every other switch, cancel any prior pay-system reference and re-register
+        the invoice via the target method's pay system; the invoice takes on that pay
+        system's default status (CREATED for CC/DIRECT_PAY/OB, APPROVED for PAD).
+        """
+        new_method = get_str_by_path(payment_request, "paymentInfo/methodOfPayment")
+        if not new_method:
+            raise BusinessException(Error.INVALID_REQUEST)
+
+        current_method = invoice.payment_method_code
+        if new_method == current_method:
+            return
+
+        if invoice.invoice_status_code not in (InvoiceStatus.CREATED.value, InvoiceStatus.SETTLEMENT_SCHEDULED.value):
+            raise BusinessException(Error.INVALID_REQUEST)
+
+        payment_account = PaymentAccount.find_by_id(invoice.payment_account_id)
+        cls._validate_switch_allowed(current_method, new_method, payment_account)
+
+        is_valid = CodeService.is_payment_method_valid_for_corp_type(invoice.corp_type_code, new_method)
+        # CC switches are paid by DIRECT_PAY, so DIRECT_PAY is allowed wherever CC is.
+        if not is_valid and new_method == PaymentMethod.DIRECT_PAY.value:
+            is_valid = CodeService.is_payment_method_valid_for_corp_type(invoice.corp_type_code, PaymentMethod.CC.value)
+        if not is_valid:
+            raise BusinessException(Error.INVALID_PAYMENT_METHOD)
+
+        invoice_reference = InvoiceReference.find_active_reference_by_invoice_id(invoice.id)
+
+        # OB → CC/DIRECT_PAY with an existing CFS reference: settle the same CFS invoice via CC.
+        is_ob_to_cc = current_method == PaymentMethod.ONLINE_BANKING.value and new_method in (
             PaymentMethod.CC.value,
             PaymentMethod.DIRECT_PAY.value,
         )
-        # can patch only if the current payment method is OB
-        if is_not_currently_on_ob or is_not_changing_to_cc:
-            raise BusinessException(Error.INVALID_REQUEST)
-
-        # check if it has any invoice references already created
-        # if there is any invoice ref , send them to the invoiced credit card flow
-
-        invoice_reference = InvoiceReference.find_active_reference_by_invoice_id(invoice.id)
-        if invoice_reference:
+        if is_ob_to_cc and invoice_reference and not cancel_cfs_invoice:
             invoice.payment_method_code = PaymentMethod.CC.value
-        else:
-            pay_service: PaymentSystemService = PaymentSystemFactory.create_from_payment_method(
-                PaymentMethod.DIRECT_PAY.value
-            )
-            payment_account = PaymentAccount.find_by_id(invoice.payment_account_id)
-            pay_service.create_invoice(
-                payment_account,
-                invoice.payment_line_items,
-                invoice,
-                corp_type_code=invoice.corp_type_code,
-            )
+            invoice.save()
+            return
 
-            invoice.payment_method_code = PaymentMethod.DIRECT_PAY.value
+        # A CC target requires an existing CFS invoice for PayBC to settle against. Without one
+        # (no active reference at this point), route through DirectSaleService (DIRECT_PAY) — the
+        # pay-connector direct sale API — which doesn't need a CFS invoice. Business rule, not a
+        # legacy hardcode: OB/DIRECT_PAY invoices without a CFS reference can only be paid this way.
+        target_method = PaymentMethod.DIRECT_PAY.value if new_method == PaymentMethod.CC.value else new_method
+        pay_service: PaymentSystemService = PaymentSystemFactory.create_from_payment_method(target_method)
+
+        if invoice_reference and cancel_cfs_invoice:
+            # Check blockers first so a refusal can't leave the CAS invoice reversed.
+            pay_service.ensure_no_payment_blockers(payment_account)
+            cls._cancel_cfs_invoice_for_switch(invoice, invoice_reference, current_method)
+
+        if invoice_reference:
+            invoice_reference.status_code = InvoiceReferenceStatus.CANCELLED.value
+            invoice_reference.save()
+
+        pay_service.create_invoice(
+            payment_account,
+            invoice.payment_line_items,
+            invoice,
+            corp_type_code=invoice.corp_type_code,
+        )
+
+        cfs_account = CfsAccountModel.find_effective_by_payment_method(payment_account.id, target_method)
+        invoice.cfs_account_id = cfs_account.id if cfs_account else None
+        invoice.payment_method_code = target_method
+        invoice.invoice_status_code = pay_service.get_default_invoice_status()
         invoice.save()
+        # Same as a newly created invoice, e.g. EFT/PAD release the record to the partner.
+        pay_service.complete_post_invoice(invoice, None)
+
+    @classmethod
+    def _cancel_cfs_invoice_for_switch(cls, invoice: Invoice, invoice_reference: InvoiceReference, current_method: str):
+        """Reverse the invoice in CAS, refusing if CAS doesn't show the full amount still owing."""
+        cfs_account = CfsAccountModel.find_by_id(invoice.cfs_account_id) if invoice.cfs_account_id else None
+        if not cfs_account:
+            raise BusinessException(Error.CFS_INVOICE_BALANCE_MISMATCH)
+        cfs_invoice = CFSService.get_invoice(cfs_account, invoice_reference.invoice_number)
+        amount_due = cfs_invoice.get("amount_due")
+        owing = Decimal(str(invoice.total)) - Decimal(str(invoice.paid or 0))
+        if amount_due is None or Decimal(str(amount_due)) != owing:
+            current_app.logger.warning(
+                "Not cancelling CFS invoice %s for invoice %s: CAS amount_due=%s, owing=%s",
+                invoice_reference.invoice_number,
+                invoice.id,
+                amount_due,
+                owing,
+            )
+            raise BusinessException(Error.CFS_INVOICE_BALANCE_MISMATCH)
+        PaymentSystemFactory.create_from_payment_method(current_method).cancel_invoice(
+            PaymentAccount.find_by_id(invoice.payment_account_id), invoice_reference.invoice_number
+        )
+
+    @classmethod
+    def switch_to_direct_pay(cls, invoice_id: int) -> None:
+        """Move an OB or CC invoice being sent a payment link to DIRECT_PAY, cancelling any CAS invoice."""
+        invoice = Invoice.find_by_id(invoice_id, skip_auth_check=True)
+        current_method = invoice.payment_method_code
+        if current_method == PaymentMethod.DIRECT_PAY.value:
+            return
+        if current_method not in (PaymentMethod.ONLINE_BANKING.value, PaymentMethod.CC.value):
+            raise BusinessException(Error.INVALID_PAYMENT_METHOD)
+        cls._convert_invoice_payment_method(
+            invoice, {"paymentInfo": {"methodOfPayment": PaymentMethod.DIRECT_PAY.value}}, cancel_cfs_invoice=True
+        )
 
     @classmethod
     def update_invoice(
@@ -319,7 +466,7 @@ class PaymentService:  # pylint: disable=too-few-public-methods
         if is_apply_credit:
             cls._apply_credit(invoice)
         else:
-            cls._convert_invoice_to_credit_card(invoice, payment_request)
+            cls._convert_invoice_payment_method(invoice, payment_request)
         current_app.logger.debug(">update_invoice")
         return invoice.asdict()
 
@@ -392,7 +539,7 @@ class PaymentService:  # pylint: disable=too-few-public-methods
         current_app.logger.debug(">accept_delete")
 
 
-def _calculate_fees(corp_type, filing_info):
+def _calculate_fees(corp_type, filing_info, exempt_gst: bool = False):
     """Calculate and return the fees based on the filing type codes."""
     fees = []
     service_fee_applied: bool = False
@@ -407,6 +554,7 @@ def _calculate_fees(corp_type, filing_info):
             is_future_effective=filing_type_info.get("futureEffective"),
             waive_fees=filing_type_info.get("waiveFees"),
             quantity=filing_type_info.get("quantity"),
+            exempt_gst=exempt_gst,
         )
         # If service fee is already applied, do not charge again.
         if service_fee_applied:

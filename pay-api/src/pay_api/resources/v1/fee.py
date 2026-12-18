@@ -26,13 +26,14 @@ from pay_api.utils.auth import jwt as _jwt
 from pay_api.utils.constants import DEFAULT_JURISDICTION, DT_SHORT_FORMAT
 from pay_api.utils.endpoints_enums import EndpointEnum
 from pay_api.utils.enums import Role
+from pay_api.utils.user_context import get_auth_account_id
 from pay_api.utils.util import convert_to_bool
 
 bp = Blueprint("FEES", __name__, url_prefix=f"{EndpointEnum.API_V1.value}/fees")
 
 
 @bp.route("/<string:corp_type>/<string:filing_type_code>", methods=["GET", "OPTIONS"])
-@cross_origin(origins="*", methods=["GET"])
+@cross_origin(methods=["GET"])
 @_jwt.has_one_of_roles([Role.VIEWER.value, Role.EDITOR.value, Role.STAFF.value])
 def get_fee_by_corp_and_filing_type(corp_type, filing_type_code):
     """Calculate the fee for the filing using the corp type/filing type and return fee."""
@@ -45,6 +46,9 @@ def get_fee_by_corp_and_filing_type(corp_type, filing_type_code):
     if _jwt.validate_roles([Role.STAFF.value]):
         waive_fees = convert_to_bool(request.args.get("waiveFees", "False"))
 
+    auth_account_id = get_auth_account_id()
+    exempt_gst = FeeSchedule.is_gst_exempt_for_auth_account(auth_account_id) if auth_account_id else False
+
     try:
         response, status = (
             FeeSchedule.find_by_corp_type_and_filing_type(
@@ -56,6 +60,7 @@ def get_fee_by_corp_and_filing_type(corp_type, filing_type_code):
                 is_future_effective=is_future_effective,
                 waive_fees=waive_fees,
                 quantity=quantity,
+                exempt_gst=exempt_gst,
             ).asdict(),
             HTTPStatus.OK,
         )
@@ -65,7 +70,7 @@ def get_fee_by_corp_and_filing_type(corp_type, filing_type_code):
 
 
 @bp.route("", methods=["GET", "OPTIONS"])
-@cross_origin(origins="*", methods=["GET"])
+@cross_origin(methods=["GET"])
 def get_products_fees():
     """Get Products Fees - the cost of a filing and the list of filings."""
     request_data = ProductFeeGetRequest.from_dict(request.args.to_dict())

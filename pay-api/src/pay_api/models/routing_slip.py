@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from marshmallow import fields
 from sqlalchemy import ForeignKey
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import column_property, relationship
 
 from pay_api.utils.enums import PaymentMethod, RoutingSlipStatus
 
@@ -79,19 +79,19 @@ class RoutingSlip(Audit):  # pylint: disable=too-many-instance-attributes
     id = db.Column(db.Integer, primary_key=True, autoincrement=True)
     number = db.Column(db.String(), unique=True)
     payment_account_id = db.Column(db.Integer, ForeignKey("payment_accounts.id"), nullable=True, index=True)
-    status = db.Column(
-        db.String(),
-        ForeignKey("routing_slip_status_codes.code"),
-        nullable=True,
-        index=True,
+    # active_history: load the old value when set on an expired object, so routing slip events can record
+    # what status / balance changed from (see routing_slip_event.py).
+    status = column_property(
+        db.Column(db.String(), ForeignKey("routing_slip_status_codes.code"), nullable=True, index=True),
+        active_history=True,
     )
     cas_mismatch = db.Column(db.Boolean(), nullable=False, default=False)
     total = db.Column(db.Numeric(), nullable=True, default=0)
-    remaining_amount = db.Column(db.Numeric(), nullable=True, default=0)
+    remaining_amount = column_property(db.Column(db.Numeric(), nullable=True, default=0), active_history=True)
     routing_slip_date = db.Column(db.Date, nullable=False)
     parent_number = db.Column(db.String(), ForeignKey("routing_slips.number"), nullable=True)
     refund_amount = db.Column(db.Numeric(), nullable=True, default=0)
-    refund_status = db.Column(db.String(), nullable=True)
+    refund_status = column_property(db.Column(db.String(), nullable=True), active_history=True)
     total_usd = db.Column(db.Numeric(), nullable=True)  # Capture total usd payments if one of payments has USD payment
     # It's not possible to update a receipt's amount or number in CAS (PUT/PATCH).
     # Allows to create a new receipt in CAS for the same routing slip number.

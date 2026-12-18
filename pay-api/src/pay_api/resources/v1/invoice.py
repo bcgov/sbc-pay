@@ -23,18 +23,20 @@ from pay_api.schemas import utils as schema_utils
 from pay_api.services import PaymentService
 from pay_api.services.auth import check_auth
 from pay_api.services.invoice import Invoice as InvoiceService
+from pay_api.services.payment_link import PaymentLinkService
 from pay_api.utils.auth import jwt as _jwt
 from pay_api.utils.constants import MAKE_PAYMENT
 from pay_api.utils.endpoints_enums import EndpointEnum
 from pay_api.utils.enums import Role
 from pay_api.utils.errors import Error
+from pay_api.utils.user_context import UserContext
 from pay_api.utils.util import get_str_by_path
 
 bp = Blueprint("INVOICE", __name__, url_prefix=f"{EndpointEnum.API_V1.value}/payment-requests")
 
 
 @bp.route("", methods=["GET", "OPTIONS"])
-@cross_origin(origins="*", methods=["GET", "POST"])
+@cross_origin(methods=["GET", "POST"])
 @_jwt.requires_roles([Role.SYSTEM.value])
 def get_invoices():
     """Get the invoice records."""
@@ -52,7 +54,7 @@ def get_invoices():
 
 
 @bp.route("", methods=["POST"])
-@cross_origin(origins="*")
+@cross_origin()
 @_jwt.requires_auth
 def post_invoice():
     """Create the payment request records."""
@@ -63,33 +65,47 @@ def post_invoice():
     if not valid_format:
         return error_to_response(Error.INVALID_REQUEST, invalid_params=schema_utils.serialize(errors))
 
-    # Check if user is authorized to perform this action
-    business_identifier = get_str_by_path(request_json, "businessInfo/businessIdentifier")
-    corp_type_code = get_str_by_path(request_json, "businessInfo/corpType")
-    authorization = check_auth(
-        business_identifier=business_identifier,
-        corp_type_code=corp_type_code,
-        contains_role=MAKE_PAYMENT,
-    )
     try:
-        response, status = (
-            PaymentService.create_invoice(request_json, authorization),
-            HTTPStatus.CREATED,
-        )
+        if Role.CREATE_EXPRESS_CHECKOUT_INVOICE.value in (UserContext().roles or []):
+            response = PaymentService.create_express_checkout_invoice(request_json)
+        else:
+            business_identifier = get_str_by_path(request_json, "businessInfo/businessIdentifier")
+            corp_type_code = get_str_by_path(request_json, "businessInfo/corpType")
+            authorization = check_auth(
+                business_identifier=business_identifier,
+                corp_type_code=corp_type_code,
+                contains_role=MAKE_PAYMENT,
+                allow_linking_key=True,
+            )
+            response = PaymentService.create_invoice(request_json, authorization)
+        status = HTTPStatus.CREATED
     except (BusinessException, ServiceUnavailableException) as exception:
         return exception.response()
     current_app.logger.debug(">post_invoice")
     return jsonify(response), status
 
 
+@bp.route("/<int:invoice_id>/payment-links", methods=["POST", "OPTIONS"])
+@cross_origin(methods=["POST"])
+@_jwt.requires_roles([Role.SYSTEM.value])
+def post_invoice_payment_link(invoice_id: int):
+    """Issue a payment link for an existing unpaid invoice; emails the account's admins by default."""
+    send_email = (request.get_json(silent=True) or {}).get("sendEmail", True)
+    try:
+        response = PaymentLinkService.create_for_invoice(invoice_id, send_email=send_email is not False)
+    except (BusinessException, ServiceUnavailableException) as exception:
+        return exception.response()
+    return jsonify(response), HTTPStatus.CREATED
+
+
 @bp.route("/<int:invoice_id>", methods=["GET", "OPTIONS"])
-@cross_origin(origins="*", methods=["GET", "DELETE", "PATCH"])
+@cross_origin(methods=["GET", "DELETE", "PATCH"])
 @_jwt.requires_auth
 def get_invoice(invoice_id):
     """Get the invoice records."""
     try:
         response, status = (
-            InvoiceService.find_by_id(invoice_id).asdict(include_dynamic_fields=True),
+            InvoiceService.find_by_id(invoice_id, allow_linking_key=True).asdict(include_dynamic_fields=True),
             HTTPStatus.OK,
         )
     except BusinessException as exception:
@@ -98,7 +114,7 @@ def get_invoice(invoice_id):
 
 
 @bp.route("/<int:invoice_id>", methods=["DELETE"])
-@cross_origin(origins="*")
+@cross_origin()
 @_jwt.requires_auth
 def delete_invoice(invoice_id):
     """Soft delete the invoice records."""
@@ -117,7 +133,7 @@ def delete_invoice(invoice_id):
 
 
 @bp.route("/<int:invoice_id>", methods=["PATCH"])
-@cross_origin(origins="*")
+@cross_origin()
 @_jwt.requires_auth
 def patch_invoice(invoice_id: int = None):
     """Update the payment method for an online banking ."""
@@ -145,7 +161,7 @@ def patch_invoice(invoice_id: int = None):
 
 
 @bp.route("/<int:invoice_id>/composite", methods=["GET", "OPTIONS"])
-@cross_origin(origins="*", methods=["GET", "DELETE", "PATCH"])
+@cross_origin(methods=["GET", "DELETE", "PATCH"])
 @_jwt.requires_auth
 def get_invoice_composite(invoice_id):
     """Get the invoice records."""
@@ -160,7 +176,7 @@ def get_invoice_composite(invoice_id):
 
 
 @bp.route("/<int:invoice_id>/reports", methods=["POST", "OPTIONS"])
-@cross_origin(origins="*", methods=["POST"])
+@cross_origin(methods=["POST"])
 @_jwt.requires_auth
 def post_invoice_report(invoice_id: int = None):
     """Update the payment method for an online banking ."""

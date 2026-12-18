@@ -24,20 +24,28 @@ from decimal import Decimal
 from unittest.mock import patch
 
 import pytest
-from flask import current_app
+from flask import abort, current_app
 from requests.exceptions import ConnectionError
 
 from pay_api.models import CorpType, FeeCode, FilingType
 from pay_api.models import DistributionCode as DistributionCodeModel
 from pay_api.models import DistributionCodeLink as DistributionCodeLinkModel
 from pay_api.models import FeeSchedule as FeeScheduleModel
+from pay_api.models import Invoice as InvoiceModel
 from pay_api.models import PaymentAccount as PaymentAccountModel
 from pay_api.models import RoutingSlip as RoutingSlipModel
 from pay_api.models.tax_rate import TaxRate
 from pay_api.schemas import utils as schema_utils
+from pay_api.utils.constants import ALL_ALLOWED_ROLES
 from pay_api.utils.enums import InvoiceStatus, PaymentMethod, Role, RoutingSlipStatus, TransactionStatus
 from tests.utilities.base_test import (
     activate_pad_account,
+    factory_corp_type_model,
+    factory_distribution_code,
+    factory_distribution_link,
+    factory_fee_model,
+    factory_fee_schedule_model,
+    factory_filing_type_model,
     factory_invoice,
     factory_invoice_reference,
     factory_payment,
@@ -863,7 +871,7 @@ def test_payment_creation_with_service_fees(session, client, jwt, app):
 
 
 def test_payment_creation_with_service_fees_for_zero_fees(session, client, jwt, app):
-    """Assert that the service fee is zero if it's a free filing."""
+    """Assert that the service fee still applies to a zero dollar filing."""
     token = jwt.create_jwt(get_claims(), token_header)
     headers = {"Authorization": f"Bearer {token}", "content-type": "application/json"}
 
@@ -874,7 +882,7 @@ def test_payment_creation_with_service_fees_for_zero_fees(session, client, jwt, 
     )
     assert rv.status_code == 201
     assert rv.json.get("_links") is not None
-    assert rv.json.get("serviceFees") == 0
+    assert rv.json.get("serviceFees") == 1.5
 
     assert schema_utils.validate(rv.json, "invoice")[0]
 
@@ -1302,6 +1310,117 @@ def test_payment_request_creation_with_account_settings(session, client, jwt, ap
     assert rv.json.get("total") == 28.5  # Wills Notice : 17, Alias : 5 each for 2, service fee 1.0
     assert rv.json.get("lineItems")[0]["serviceFees"] == 1.5
     assert rv.json.get("lineItems")[1]["serviceFees"] == 0
+
+
+def _gst_fee_schedule(code: str, payment_methods: list):
+    """Create a GST enabled fee schedule for tests."""
+    corp_type = factory_corp_type_model(f"{code}C", "TEST")
+    corp_type.payment_methods = payment_methods
+    corp_type.save()
+    filing_type = factory_filing_type_model(f"{code}F", "TEST")
+    schedule = factory_fee_schedule_model(
+        filing_type,
+        corp_type,
+        factory_fee_model(f"{code}M", 100),
+        service_fee=factory_fee_model(f"{code}S", 1.5),
+        statutory_fees_gst_added=True,
+        service_fees_gst_added=True,
+    )
+    service_dist = factory_distribution_code(f"{code}svc").save()
+    dist = factory_distribution_code(f"{code}main", service_fee_dist_id=service_dist.distribution_code_id).save()
+    factory_distribution_link(dist.distribution_code_id, schedule.fee_schedule_id).save()
+    return corp_type.code, filing_type.code
+
+
+def _gst_payment_request(corp_type: str, filing_type: str):
+    """Return a payment request payload for a gst enabled fee schedule."""
+    return {
+        "businessInfo": {
+            "businessIdentifier": "CP0001234",
+            "corpType": corp_type,
+            "businessName": "ABC Corp",
+            "contactInfo": {
+                "city": "Victoria",
+                "postalCode": "V8P2P2",
+                "province": "BC",
+                "addressLine1": "100 Douglas Street",
+                "country": "CA",
+            },
+        },
+        "filingInfo": {"filingTypes": [{"filingTypeCode": filing_type}]},
+    }
+
+
+def test_create_ejv_payment_request_exempts_gst(session, client, jwt, app):
+    """Assert GST is not charged on EJV invoices, even for a GST enabled fee schedule."""
+    corp_type, filing_type = _gst_fee_schedule("EX_GST", [PaymentMethod.EJV.value])
+
+    token = jwt.create_jwt(get_claims(role=Role.SYSTEM.value), token_header)
+    headers = {"Authorization": f"Bearer {token}", "content-type": "application/json"}
+    rv = client.post(
+        "/api/v1/accounts",
+        data=json.dumps(get_gov_account_payload(account_id=1234)),
+        headers=headers,
+    )
+    auth_account_id = rv.json.get("accountId")
+
+    token = jwt.create_jwt(get_claims(), token_header)
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "content-type": "application/json",
+        "Account-Id": auth_account_id,
+    }
+    rv = client.post(
+        "/api/v1/payment-requests",
+        data=json.dumps(_gst_payment_request(corp_type, filing_type)),
+        headers=headers,
+    )
+
+    assert rv.status_code == 201
+    assert rv.json.get("paymentMethod") == PaymentMethod.EJV.value
+    assert rv.json.get("total") == 101.5
+    # GST lines are not included when they are zero (partner backwards compatibility).
+    assert "gst" not in rv.json
+    for line_item in rv.json.get("lineItems"):
+        assert "statutoryFeesGst" not in line_item
+        assert "serviceFeesGst" not in line_item
+
+    invoice = InvoiceModel.find_by_id(rv.json.get("id"))
+    assert invoice.gst == 0
+    for line in invoice.payment_line_items:
+        assert line.statutory_fees_gst == 0
+        assert line.service_fees_gst == 0
+
+    # Assert fee schedule configuration was not changed
+    fee_schedule = FeeScheduleModel.find_by_filing_type_and_corp_type(corp_type, filing_type)
+    assert fee_schedule.statutory_fees_gst_added is True
+    assert fee_schedule.service_fees_gst_added is True
+
+
+def test_create_non_ejv_payment_request_still_charges_gst(session, client, jwt, app):
+    """Assert gst exemption does not apply to non EJV payment method."""
+    corp_type, filing_type = _gst_fee_schedule("CHRG_GST", [PaymentMethod.DIRECT_PAY.value])
+
+    token = jwt.create_jwt(get_claims(), token_header)
+    headers = {"Authorization": f"Bearer {token}", "content-type": "application/json"}
+    rv = client.post(
+        "/api/v1/payment-requests",
+        data=json.dumps(_gst_payment_request(corp_type, filing_type)),
+        headers=headers,
+    )
+
+    assert rv.status_code == 201
+    assert rv.json.get("paymentMethod") == PaymentMethod.DIRECT_PAY.value
+
+    gst_rate = TaxRate.get_gst_effective_rate(datetime.now(tz=UTC))
+    expected_gst = round(Decimal(str(100)) * gst_rate, 2) + round(Decimal(str(1.5)) * gst_rate, 2)
+    assert expected_gst > 0
+    assert rv.json.get("gst") == float(expected_gst)
+    assert rv.json.get("total") == float(Decimal(str(100)) + Decimal(str(1.5)) + expected_gst)
+
+    invoice = InvoiceModel.find_by_id(rv.json.get("id"))
+    assert invoice.gst == expected_gst
+    assert sum(line.statutory_fees_gst + line.service_fees_gst for line in invoice.payment_line_items) == expected_gst
 
 
 def test_create_ejv_payment_request_non_billable_account(session, client, jwt, app):
@@ -1879,3 +1998,186 @@ def test_payment_request_gst_field_behavior(session, client, jwt, app):
         assert line_item["gst"] == 0, "Line item GST amount should be 0 when invoice has no GST"
         assert "statutoryFeesGst" not in line_item, "statutoryFeesGst should be hidden when invoice has no GST"
         assert "serviceFeesGst" not in line_item, "serviceFeesGst should be hidden when invoice has no GST"
+
+
+@pytest.mark.parametrize(
+    "linking_key_header",
+    [
+        {"Account-Linking-Key": "test-linking-key"},
+        {},
+    ],
+)
+def test_payment_request_creation_with_linking_key(
+    session, client, jwt, app, linking_key_auth_mock, linking_key_header
+):
+    """Assert invoice is created under the appropriate account based on the presence of a linking key."""
+    source_account_id = "88888"
+    vendor_account_id = "99999"
+    expected_account_id = vendor_account_id if linking_key_header else source_account_id
+
+    token = jwt.create_jwt(get_claims(), token_header)
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "content-type": "application/json",
+        **linking_key_header,
+    }
+
+    with patch(
+        "pay_api.services.auth.RestService.get",
+        side_effect=linking_key_auth_mock(source_account_id, vendor_account_id),
+    ) as mock_get:
+        rv = client.post("/api/v1/payment-requests", data=json.dumps(get_payment_request()), headers=headers)
+
+    assert rv.status_code == 201
+
+    called_additional_headers = mock_get.call_args.kwargs.get("additional_headers")
+    if linking_key_header:
+        assert called_additional_headers == linking_key_header
+    else:
+        assert called_additional_headers is None
+
+    # Assert the invoice's payment account resolves to the expected (vendor vs source) auth account id.
+    invoice = InvoiceModel.find_by_id(rv.json.get("id"))
+    payment_account = PaymentAccountModel.find_by_id(invoice.payment_account_id)
+    assert payment_account.auth_account_id == expected_account_id
+
+
+def test_payment_request_creation_account_id_ignores_linking_key(session, client, jwt, app, linking_key_auth_mock):
+    """Assert Account-Linking-Key has no effect when the caller already has an Account-Id present.
+
+    Vendor-account invoice creation via a linking key is used when only business_identifier exists for check_auth
+    (i.e. business-filing invoices). When Account-Id is present, check_auth
+    takes the org-based branch instead, which never forwards Account-Linking-Key to auth-api, so
+    the invoice must still be created under the source account.
+    """
+    source_account_id = "77777"
+    vendor_account_id = "99999"
+
+    token = jwt.create_jwt(get_claims(), token_header)
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "content-type": "application/json",
+        "Account-Id": source_account_id,
+        "Account-Linking-Key": "attempted-linking-key",
+    }
+
+    with patch(
+        "pay_api.services.auth.RestService.get",
+        side_effect=linking_key_auth_mock(source_account_id, vendor_account_id),
+    ) as mock_get:
+        rv = client.post("/api/v1/payment-requests", data=json.dumps(get_payment_request()), headers=headers)
+
+    assert rv.status_code == 201
+
+    # Linking key should not be included as this is not a business-filing invoice.
+    called_additional_headers = mock_get.call_args.kwargs.get("additional_headers")
+    assert not called_additional_headers or "Account-Linking-Key" not in called_additional_headers
+
+    invoice = InvoiceModel.find_by_id(rv.json.get("id"))
+    payment_account = PaymentAccountModel.find_by_id(invoice.payment_account_id)
+    assert payment_account.auth_account_id == source_account_id
+
+
+def _authorize_via_linking_key_only(business_identifier, account_id=None, **kwargs):  # noqa: ARG001
+    """Mock check_auth: authorize only when called via the business-identifier/linking-key branch."""
+    if account_id is None:
+        return {"roles": ["edit", "view", "make_payment"]}
+    abort(403)
+
+
+def test_get_invoice_linking_key_allows_business_filing_access(session, client, jwt, app):
+    """Assert a linking-key holder can fetch a business-filing invoice they don't directly own.
+
+    _check_for_auth routes to check_auth without an account_id (business_identifier only) when a
+    linking key is present and the invoice has a business_identifier.
+    """
+    vendor_account = factory_payment_account(auth_account_id="VENDOR_777")
+    vendor_account.save()
+    invoice = factory_invoice(payment_account=vendor_account, business_identifier="CP0001234")
+    invoice.save()
+
+    token = jwt.create_jwt(get_claims(), token_header)
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "content-type": "application/json",
+        "Account-Linking-Key": "test-linking-key",
+    }
+
+    with patch("pay_api.services.invoice.check_auth", side_effect=_authorize_via_linking_key_only) as mock_check_auth:
+        rv = client.get(f"/api/v1/payment-requests/{invoice.id}", headers=headers)
+
+    assert rv.status_code == 200
+
+    mock_check_auth.assert_called_once()
+    called_args, called_kwargs = mock_check_auth.call_args
+    assert called_args[0] == "CP0001234"  # business_identifier
+    assert called_kwargs.get("account_id") is None
+    assert called_kwargs.get("one_of_roles") == ALL_ALLOWED_ROLES
+
+
+def test_get_invoice_linking_key_denied_for_non_business_invoice(session, client, jwt, app):
+    """Assert a linking key does not grant access to a non-business-filing invoice."""
+    owner_account = factory_payment_account(auth_account_id="OWNER_999")
+    owner_account.save()
+    invoice = factory_invoice(payment_account=owner_account, business_identifier=None)
+    invoice.save()
+
+    token = jwt.create_jwt(get_claims(), token_header)
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "content-type": "application/json",
+        "Account-Linking-Key": "test-linking-key",
+    }
+
+    with patch("pay_api.services.invoice.check_auth", side_effect=_authorize_via_linking_key_only) as mock_check_auth:
+        rv = client.get(f"/api/v1/payment-requests/{invoice.id}", headers=headers)
+
+    assert rv.status_code == 403
+
+    mock_check_auth.assert_called_once()
+    called_args, called_kwargs = mock_check_auth.call_args
+    assert called_args[0] is None  # business_identifier
+    assert called_kwargs.get("account_id") == "OWNER_999"
+    assert called_kwargs.get("one_of_roles") == ALL_ALLOWED_ROLES
+
+
+@pytest.mark.parametrize("environment", ["local", "sandbox"])
+@pytest.mark.parametrize(
+    "payment_method",
+    [PaymentMethod.DIRECT_PAY.value, PaymentMethod.CC.value, PaymentMethod.ONLINE_BANKING.value],
+)
+def test_payment_request_api_user_payment_required(session, client, jwt, app, payment_method, environment):
+    """Assert API users get 402 for paid filings needing a payment action, but zero-fee filings succeed."""
+    original_env = app.config.get("ENVIRONMENT_NAME")
+    app.config["ENVIRONMENT_NAME"] = environment
+    try:
+        token = jwt.create_jwt(get_claims(roles=[Role.API_USER.value]), token_header)
+        headers = {"Authorization": f"Bearer {token}", "content-type": "application/json"}
+
+        rv = client.post(
+            "/api/v1/payment-requests",
+            data=json.dumps(get_payment_request_with_payment_method(payment_method=payment_method)),
+            headers=headers,
+        )
+        assert rv.status_code == 402
+        assert rv.json.get("type") == "INVALID_PAYMENT_METHOD"
+
+        rv = client.post(
+            "/api/v1/payment-requests", data=json.dumps(get_zero_dollar_payment_request()), headers=headers
+        )
+        assert rv.status_code == 201
+    finally:
+        app.config["ENVIRONMENT_NAME"] = original_env
+
+
+def test_payment_request_non_api_user_direct_pay_allowed(session, client, jwt, app):
+    """Assert non-API users are unaffected by the API-user 402 check."""
+    token = jwt.create_jwt(get_claims(), token_header)
+    headers = {"Authorization": f"Bearer {token}", "content-type": "application/json"}
+
+    rv = client.post(
+        "/api/v1/payment-requests",
+        data=json.dumps(get_payment_request_with_payment_method(payment_method=PaymentMethod.DIRECT_PAY.value)),
+        headers=headers,
+    )
+    assert rv.status_code == 201

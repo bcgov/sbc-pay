@@ -15,7 +15,7 @@
 """Common setup and fixtures for the py-test suite used by this service."""
 
 import os
-from unittest.mock import DEFAULT, patch
+from unittest.mock import DEFAULT, MagicMock, patch
 
 import pytest
 from flask_migrate import Migrate, upgrade
@@ -168,6 +168,26 @@ def auth_mock(monkeypatch):
 
 
 @pytest.fixture()
+def linking_key_auth_mock():
+    """Return a factory for a RestService.get side-effect mimicking auth-api's linking-key authorization response."""
+
+    def _factory(source_account_id: str, vendor_account_id: str, roles: list = None):
+        def _mock(url, *args, **kwargs):  # noqa: ARG001
+            additional_headers = kwargs.get("additional_headers") or {}
+            payment_account_id = vendor_account_id if "Account-Linking-Key" in additional_headers else source_account_id
+            mock_response = MagicMock()
+            mock_response.json.return_value = {
+                "roles": ["edit", "view", "make_payment"] if roles is None else roles,
+                "account": {"id": source_account_id, "paymentAccountId": payment_account_id},
+            }
+            return mock_response
+
+        return _mock
+
+    return _factory
+
+
+@pytest.fixture()
 def public_user_mock(monkeypatch):
     """Mock user_context."""
 
@@ -268,7 +288,8 @@ def rest_call_mock(monkeypatch):
 def admin_users_mock(monkeypatch):
     """Mock auth rest call to get org admins."""
 
-    def get_account_admin_users(auth_account_id):
+    # **kwargs so callers passing use_service_account / roles don't blow up on the stub.
+    def get_account_admin_users(auth_account_id, **kwargs):  # noqa: ARG001
         return {
             "members": [
                 {

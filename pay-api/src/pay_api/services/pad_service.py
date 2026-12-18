@@ -27,6 +27,7 @@ from pay_api.services.cfs_service import CFSService
 from pay_api.services.invoice import Invoice
 from pay_api.services.invoice_reference import InvoiceReference
 from pay_api.services.payment_account import PaymentAccount
+from pay_api.services.payment_link import PaymentLinkService
 from pay_api.utils.enums import CfsAccountStatus, InvoiceStatus, PaymentMethod, PaymentSystem
 from pay_api.utils.errors import Error
 from pay_api.utils.user_context import user_context
@@ -50,6 +51,12 @@ class PadService(PaymentSystemService, CFSService):
         """Return CREATED as the default invoice status."""
         return InvoiceStatus.APPROVED.value
 
+    def ensure_no_payment_blockers(self, payment_account: PaymentAccount) -> None:
+        """Ensure no payment blockers are present, including a PAD restriction."""
+        super().ensure_no_payment_blockers(payment_account)
+        if payment_account.restrict_pad:
+            raise BusinessException(Error.PAD_PAYMENT_METHOD_RESTRICTED)
+
     def create_account(
         self,
         identifier: str,  # noqa: ARG002
@@ -70,6 +77,11 @@ class PadService(PaymentSystemService, CFSService):
 
     def update_account(self, name: str, cfs_account: CfsAccountModel, payment_info: dict[str, Any]) -> CfsAccountModel:  # noqa: ARG002
         """Update account in CFS."""
+        is_sandbox = current_app.config.get("ENVIRONMENT_NAME") == "sandbox"
+        bank_fields = ("bankInstitutionNumber", "bankTransitNumber", "bankAccountNumber")
+        # Sandbox PAD doesn't need bank details, so a request without them is not a bank change.
+        if is_sandbox and not any(payment_info.get(field) for field in bank_fields):
+            return cfs_account
         bank_info_changed = (
             str(payment_info.get("bankInstitutionNumber")) != cfs_account.bank_number
             or str(payment_info.get("bankTransitNumber")) != cfs_account.bank_branch_number
@@ -77,15 +89,20 @@ class PadService(PaymentSystemService, CFSService):
         )
         # CFS IDs are populated by the CREATE_CFS_ACCOUNTS job; reject bank updates until setup is complete
         # to avoid calling CFS with None party/account/site values.
+        # Sandbox never calls CFS, so its PAD accounts have no CFS IDs.
         cfs_setup_incomplete = not (cfs_account.cfs_party and cfs_account.cfs_account and cfs_account.cfs_site)
-        if bank_info_changed and (cfs_setup_incomplete or cfs_account.status == CfsAccountStatus.PENDING.value):
+        if (
+            bank_info_changed
+            and not is_sandbox
+            and (cfs_setup_incomplete or cfs_account.status == CfsAccountStatus.PENDING.value)
+        ):
             raise BusinessException(Error.CFS_ACCOUNT_SETUP_IN_PROGRESS)
         if bank_info_changed:
             # This means, PAD account details have changed. So update banking details for this CFS account
             # Call cfs service to add new bank info.
             current_app.logger.info(f"Updating PAD account details for {cfs_account}")
 
-            if current_app.config.get("ENVIRONMENT_NAME") == "sandbox":
+            if is_sandbox:
                 current_app.logger.info("Sandbox environment, skipping CFS update.")
                 instrument_number = "1"
             else:
@@ -154,6 +171,17 @@ class PadService(PaymentSystemService, CFSService):
         **kwargs,  # noqa: ARG002
     ) -> None:
         """Complete any post invoice activities if needed."""
+        # Express-checkout PAD invoices (identified by the presence of an invoice_payment_links row)
+        # hold the create-time notification. Customer's money hasn't moved yet (CFS ack + reversal
+        # window still pending); the drain job publishes once safe. Regular PAD invoices for the
+        # same corp type publish normally here.
+        # Reversals go directly through release_payment_or_reversal from refund.py and are unaffected.
+        if PaymentLinkService.is_express_checkout_invoice(invoice.id):
+            current_app.logger.info(
+                "Skipping create-time publish for express-checkout PAD invoice %s; drain job will handle.",
+                invoice.id,
+            )
+            return
         # Publish message to the queue with payment token, so that they can release records on their side.
         self.release_payment_or_reversal(invoice=invoice)
 

@@ -22,7 +22,11 @@ from unittest.mock import patch
 import pytest
 from werkzeug.exceptions import HTTPException
 
-from pay_api.services.auth import check_auth, get_account_info_with_contact
+from pay_api.services.auth import (
+    check_auth,
+    get_account_admin_emails,
+    get_account_info_with_contact,
+)
 from pay_api.utils.constants import EDIT_ROLE, VIEW_ROLE
 from pay_api.utils.user_context import UserContext, get_original_user_sub, get_original_username
 
@@ -162,3 +166,70 @@ def test_get_account_info_with_contact(session, public_user_mock, contacts, expe
         )
 
     assert account_info["contact"] == expected_contact
+
+
+@pytest.mark.parametrize(
+    "linking_key_header,expected_additional_headers",
+    [
+        ("some-linking-key", {"Account-Linking-Key": "some-linking-key"}),
+        (None, None),
+    ],
+)
+def test_check_auth_forwards_linking_key_for_business_identifier(
+    app, session, public_user_mock, linking_key_header, expected_additional_headers
+):
+    """Assert check_auth forwards the Account-Linking-Key header on the business-identifier branch."""
+    headers = {"Account-Linking-Key": linking_key_header} if linking_key_header else {}
+    with app.test_request_context(headers=headers):
+        with patch("pay_api.services.auth.RestService.get") as mock_get:
+            mock_get.return_value.json.return_value = {"roles": [EDIT_ROLE], "account": {"id": "1234"}}
+            check_auth("CP0001234", contains_role=EDIT_ROLE, allow_linking_key=True)
+
+        assert mock_get.call_args.kwargs["additional_headers"] == expected_additional_headers
+
+
+def test_check_auth_never_forwards_linking_key_without_explicit_opt_in(app, session, public_user_mock):
+    """Assert check_auth never forwards Account-Linking-Key when allow_linking_key is left at its default."""
+    headers = {"Account-Linking-Key": "some-linking-key"}
+    with app.test_request_context(headers=headers):
+        with patch("pay_api.services.auth.RestService.get") as mock_get:
+            mock_get.return_value.json.return_value = {"roles": [EDIT_ROLE], "account": {"id": "1234"}}
+            check_auth("CP0001234", account_id=None, contains_role=EDIT_ROLE)
+
+        assert mock_get.call_args.kwargs["additional_headers"] is None
+
+
+def test_get_account_admin_emails(app):
+    """Active admins' first contact emails are returned; members without one are skipped."""
+    members = {
+        "members": [
+            {"user": {"contacts": [{"email": "admin@example.com"}, {"email": "second@example.com"}]}},
+            {"user": {"contacts": [{"email": "admin2@example.com"}]}},
+            {"user": {"contacts": []}},
+            {"user": {"contacts": [{"email": None}]}},
+            {"user": None},
+        ]
+    }
+    with (
+        app.app_context(),
+        patch("pay_api.services.auth.get_service_account_token", return_value="sa-token"),
+        patch("pay_api.services.auth.RestService.get") as mock_get,
+    ):
+        mock_get.return_value.json.return_value = members
+        emails = get_account_admin_emails("1234")
+
+    assert emails == ["admin@example.com", "admin2@example.com"]
+    url, token = mock_get.call_args.args[:2]
+    assert url.endswith("orgs/1234/members?status=ACTIVE&roles=ADMIN")
+    assert token == "sa-token"  # noqa: S105
+
+
+def test_get_account_admin_emails_no_members(app):
+    """An org with no matching members yields no recipients."""
+    with (
+        app.app_context(),
+        patch("pay_api.services.auth.get_service_account_token", return_value="sa-token"),
+        patch("pay_api.services.auth.RestService.get") as mock_get,
+    ):
+        mock_get.return_value.json.return_value = {}
+        assert get_account_admin_emails("1234") == []

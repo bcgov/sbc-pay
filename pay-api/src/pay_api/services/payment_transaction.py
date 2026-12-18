@@ -17,23 +17,28 @@ from __future__ import annotations
 
 import uuid  # noqa: TC003
 from datetime import UTC, datetime
+from decimal import Decimal
 
 from flask import current_app
 from sbc_common_components.utils.enums import QueueMessageTypes
 
 from pay_api.exceptions import BusinessException, ServiceUnavailableException
 from pay_api.factory.payment_system_factory import PaymentSystemFactory
+from pay_api.models import CfsAccount as CfsAccountModel
 from pay_api.models import InvoiceReference as InvoiceReferenceModel
 from pay_api.models import PaymentTransaction as PaymentTransactionModel
 from pay_api.models import PaymentTransactionSchema
 from pay_api.models import Receipt as ReceiptModel
 from pay_api.services import gcp_queue_publisher
 from pay_api.services.base_payment_system import PaymentSystemService  # noqa: TC001
+from pay_api.services.cfs_service import CFSService
+from pay_api.services.email_service import send_receipt_notification
 from pay_api.services.flags import flags
 from pay_api.services.gcp_queue_publisher import QueueMessage
 from pay_api.services.invoice import Invoice
 from pay_api.services.invoice_reference import InvoiceReference
 from pay_api.services.payment_account import PaymentAccount
+from pay_api.services.payment_link import PaymentLinkService
 from pay_api.services.receipt import Receipt
 from pay_api.utils.dataclasses import PaymentToken
 from pay_api.utils.enums import (
@@ -471,6 +476,10 @@ class PaymentTransaction:  # pylint: disable=too-many-instance-attributes, too-m
 
         # Publish message to unlock account if account is locked.
         if payment.payment_status_code == PaymentStatus.COMPLETED.value:
+            # After the save above — the receipt rows are committed, so the mail can't
+            # describe a payment that later rolls back.
+            for invoice in invoices:
+                send_receipt_notification(invoice)
             active_failed_payments = Payment.get_failed_payments(auth_account_id=payment_account.auth_account_id)
             current_app.logger.info("active_failed_payments %s", active_failed_payments)
             # Note this will take some thought if we have multiple payment methods running at once in the future.
@@ -492,6 +501,19 @@ class PaymentTransaction:  # pylint: disable=too-many-instance-attributes, too-m
         payment.paid_amount = receipt_details[2]
         payment.payment_date = datetime.now(tz=UTC)
         transaction_dao.status_code = TransactionStatus.COMPLETED.value
+
+        if float(payment.paid_amount) < float(payment.invoice_amount) and PaymentTransaction._is_settled_in_cfs(
+            invoices, payment
+        ):
+            # PayBC charges what CAS says is due. CAS can settle part of an invoice itself (e.g. by applying a
+            # credit memo), so a lower charge is still a full payment.
+            current_app.logger.warning(
+                "CAS shows %s as settled. Paid : %s, Owed- %s. Treating the payment as complete.",
+                payment.invoice_number,
+                payment.paid_amount,
+                payment.invoice_amount,
+            )
+            payment.invoice_amount = payment.paid_amount
 
         if float(payment.paid_amount) < float(payment.invoice_amount):
             current_app.logger.critical(
@@ -534,6 +556,20 @@ class PaymentTransaction:  # pylint: disable=too-many-instance-attributes, too-m
                     ]:
                         current_app.logger.info(f"Release record for invoice : {invoice.id} ")
                         PaymentTransaction.publish_status(transaction_dao, invoice)
+
+    @staticmethod
+    def _is_settled_in_cfs(invoices, payment) -> bool:
+        """Return True if CAS shows nothing due on the invoice the payment was for."""
+        if not invoices or not invoices[0].cfs_account_id:
+            return False
+        cfs_account = CfsAccountModel.find_by_id(invoices[0].cfs_account_id)
+        try:
+            cfs_invoice = CFSService.get_invoice(cfs_account, payment.invoice_number)
+        except Exception:  # NOQA # pylint: disable=broad-except
+            current_app.logger.error(f"Could not get CFS invoice {payment.invoice_number}", exc_info=True)
+            return False
+        amount_due = cfs_invoice.get("amount_due")
+        return amount_due is not None and Decimal(str(amount_due)) == 0
 
     @staticmethod
     def __wrap_dao(transaction_dao):
@@ -583,21 +619,29 @@ class PaymentTransaction:  # pylint: disable=too-many-instance-attributes, too-m
             status_code = "TRANSACTION_FAILED"
 
         try:
+            topic = get_topic_for_corp_type(invoice.corp_type_code)
             gcp_queue_publisher.publish_to_queue(
                 QueueMessage(
                     source=QueueSources.PAY_API.value,
                     message_type=QueueMessageTypes.PAYMENT.value,
                     payload=PaymentTransaction.create_event_payload(invoice, status_code),
-                    topic=get_topic_for_corp_type(invoice.corp_type_code),
+                    topic=topic,
                     corp_type=invoice.corp_type_code,
+                    attributes={
+                        "statusCode": status_code,
+                        "corpTypeCode": invoice.corp_type_code,
+                        "paymentMethod": invoice.payment_method_code,
+                    },
                 )
             )
+            # Stamp partner_notified_at on the express-checkout link row (no-op otherwise).
+            PaymentLinkService.stamp_partner_notified(invoice.id)
 
-        except Exception as e:  # NOQA pylint: disable=broad-except
-            current_app.logger.error(e)
-            current_app.logger.warning(
-                f"Notification to Queue failed, marking the transaction : {transaction_dao.id} as EVENT_FAILED",
-                e,
+        except Exception:  # NOQA pylint: disable=broad-except
+            current_app.logger.exception(
+                "Notification to Queue (Topic : %s) failed, marking the transaction %s as EVENT_FAILED",
+                topic,
+                transaction_dao.id,
             )
             transaction_dao.status_code = TransactionStatus.EVENT_FAILED.value
         current_app.logger.debug(">publish_status")

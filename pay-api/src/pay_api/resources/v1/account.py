@@ -28,7 +28,7 @@ from pay_api.utils.auth import jwt as _jwt
 from pay_api.utils.constants import EDIT_ROLE, VIEW_ROLE
 from pay_api.utils.dataclasses import PurchaseHistorySearch
 from pay_api.utils.endpoints_enums import EndpointEnum
-from pay_api.utils.enums import CfsAccountStatus, ContentType, PaymentMethod, Role, RolePattern
+from pay_api.utils.enums import CfsAccountStatus, ContentType, Role, RolePattern, Scope
 from pay_api.utils.errors import Error
 from pay_api.utils.product_auth_util import ProductAuthUtil
 from pay_api.utils.user_context import UserContext, user_context
@@ -37,7 +37,7 @@ bp = Blueprint("ACCOUNTS", __name__, url_prefix=f"{EndpointEnum.API_V1.value}/ac
 
 
 @bp.route("", methods=["POST", "OPTIONS"])
-@cross_origin(origins="*", methods=["POST"])
+@cross_origin(methods=["POST"])
 @_jwt.requires_auth
 @_jwt.has_one_of_roles([Role.SYSTEM.value])
 def post_account():
@@ -46,22 +46,13 @@ def post_account():
     request_json = request.get_json()
     current_app.logger.debug(request_json)
 
-    # Check if sandbox request is authorized.
-    is_sandbox = current_app.config.get("ENVIRONMENT_NAME") == "sandbox"
-    if is_sandbox and request_json.get("paymentInfo", {}).get("methodOfPayment", []) in [
-        PaymentMethod.ONLINE_BANKING.value,
-        PaymentMethod.DIRECT_PAY.value,
-    ]:
-        current_app.logger.info('Overriding methodOfPayment to "PAD" for sandbox request')
-        request_json["paymentInfo"]["methodOfPayment"] = PaymentMethod.PAD.value
-
     # Validate the input request
     valid_format, errors = schema_utils.validate(request_json, "account_info")
 
     if not valid_format:
         return error_to_response(Error.INVALID_REQUEST, invalid_params=schema_utils.serialize(errors))
     try:
-        response = PaymentAccountService.create(request_json, is_sandbox)
+        response = PaymentAccountService.create(request_json)
         status = (
             HTTPStatus.ACCEPTED
             if response.cfs_account_id and response.cfs_account_status == CfsAccountStatus.PENDING.value
@@ -74,7 +65,7 @@ def post_account():
 
 
 @bp.route("/search/eft", methods=["GET", "OPTIONS"])
-@cross_origin(origins="*", methods=["GET"])
+@cross_origin(methods=["GET"])
 @_jwt.requires_auth
 @_jwt.has_one_of_roles([Role.SYSTEM.value, Role.MANAGE_EFT.value])
 def get_eft_accounts():
@@ -91,7 +82,7 @@ def get_eft_accounts():
 
 # NOTE: STRR and BAR use this route to check the PAD status and/or payment method, be careful when changing.
 @bp.route("/<string:account_number>", methods=["GET", "OPTIONS"])
-@cross_origin(origins="*", methods=["GET", "PUT", "DELETE"])
+@cross_origin(methods=["GET", "PUT", "DELETE"])
 @_jwt.requires_auth
 def get_account(account_number: str):
     """Get payment account details."""
@@ -104,16 +95,17 @@ def get_account(account_number: str):
         account_id=account_number,
         one_of_roles=[EDIT_ROLE, VIEW_ROLE],
     )
-    response, status = (
-        PaymentAccountService.find_by_auth_account_id(account_number).asdict(),
-        HTTPStatus.OK,
-    )
+    service = PaymentAccountService.find_by_auth_account_id(account_number)
+    # Optional ?payment_method=... surfaces the cfsAccount block for a specific
+    # method's CFS row instead of the account's default (express-checkout).
+    if payment_method := request.args.get("payment_method"):
+        service._cfs_payment_method_override = payment_method  # pylint:disable=protected-access
     current_app.logger.debug(">get_account")
-    return jsonify(response), status
+    return jsonify(service.asdict()), HTTPStatus.OK
 
 
 @bp.route("/<string:account_number>/eft", methods=["PATCH"])
-@cross_origin(origins="*")
+@cross_origin()
 @_jwt.has_one_of_roles([Role.SYSTEM.value])
 def patch_account(account_number: str):
     """Enable eft for an account."""
@@ -131,21 +123,43 @@ def patch_account(account_number: str):
     return jsonify(response.asdict()), status
 
 
+@bp.route("/<string:account_number>/email-notifications", methods=["POST"])
+@cross_origin()
+@_jwt.has_one_of_roles([Role.SYSTEM.value])
+def post_account_email_notification(account_number: str):
+    """Queue an account-mailer email for the account.
+
+    e.g. {"notificationType": "ONLINE_BANKING_REMOVED", "data": {"productCode": "STRR"}}
+    """
+    current_app.logger.info("<post_account_email_notification")
+    request_json = request.get_json(silent=True) or {}
+    try:
+        PaymentAccountService.send_account_notification(
+            account_number, request_json.get("notificationType"), request_json.get("data")
+        )
+    except BusinessException as exception:
+        return exception.response()
+    current_app.logger.debug(">post_account_email_notification")
+    return jsonify({}), HTTPStatus.ACCEPTED
+
+
 @bp.route("/<string:account_number>", methods=["PUT"])
-@cross_origin(origins="*")
+@cross_origin()
 @_jwt.has_one_of_roles([Role.SYSTEM.value])
 def put_account(account_number: str):
     """Update the payment account records."""
     current_app.logger.info(f"<put_account {account_number}")
     request_json = request.get_json()
-    current_app.logger.debug(request_json)
+    scope_value = request.args.get("scope", None)
+    scope = Scope(scope_value) if scope_value else None
+    current_app.logger.debug("scope = %s", scope)
     # Validate the input request
     valid_format, errors = schema_utils.validate(request_json, "account_info")
 
     if not valid_format:
         return error_to_response(Error.INVALID_REQUEST, invalid_params=schema_utils.serialize(errors))
     try:
-        response = PaymentAccountService.update(account_number, request_json)
+        response = PaymentAccountService.update(account_number, request_json, scope)
     except ServiceUnavailableException as exception:
         return exception.response()
     except BusinessException as exception:
@@ -162,7 +176,7 @@ def put_account(account_number: str):
 
 
 @bp.route("/<string:account_number>", methods=["DELETE"])
-@cross_origin(origins="*")
+@cross_origin()
 @_jwt.has_one_of_roles([Role.SYSTEM.value])
 def delete_account(account_number: str):
     """Delete payment account details."""
@@ -184,7 +198,7 @@ def delete_account(account_number: str):
 
 
 @bp.route("/<string:account_number>/fees", methods=["GET", "OPTIONS"])
-@cross_origin(origins="*", methods=["GET", "POST", "DELETE"])
+@cross_origin(methods=["GET", "POST", "DELETE"])
 @_jwt.requires_auth
 @_jwt.has_one_of_roles([Role.MANAGE_ACCOUNTS.value])
 def get_account_fees(account_number: str):
@@ -199,7 +213,7 @@ def get_account_fees(account_number: str):
 
 
 @bp.route("/<string:account_number>/fees", methods=["POST"])
-@cross_origin(origins="*")
+@cross_origin()
 @_jwt.requires_auth
 @_jwt.has_one_of_roles([Role.MANAGE_ACCOUNTS.value])
 def post_account_fees(account_number: str):
@@ -223,7 +237,7 @@ def post_account_fees(account_number: str):
 
 
 @bp.route("/<string:account_number>/fees", methods=["DELETE"])
-@cross_origin(origins="*")
+@cross_origin()
 @_jwt.requires_auth
 @_jwt.has_one_of_roles([Role.MANAGE_ACCOUNTS.value])
 def delete_account_fees(account_number: str):
@@ -235,7 +249,7 @@ def delete_account_fees(account_number: str):
 
 
 @bp.route("/<string:account_number>/fees/<string:product>", methods=["PUT", "OPTIONS"])
-@cross_origin(origins="*", methods=["PUT"])
+@cross_origin(methods=["PUT"])
 @_jwt.requires_auth
 @_jwt.has_one_of_roles([Role.MANAGE_ACCOUNTS.value])
 def put_account_fee_product(account_number: str, product: str):
@@ -264,7 +278,7 @@ def put_account_fee_product(account_number: str, product: str):
 
 
 @bp.route("/<string:account_number>/payments/queries", methods=["POST", "OPTIONS"])
-@cross_origin(origins="*", methods=["POST"])
+@cross_origin(methods=["POST"])
 @_jwt.requires_auth
 def post_search_purchase_history(account_number: str):
     """Search purchase history."""
@@ -343,7 +357,7 @@ def _check_purchase_history_auth(any_org_transactions: bool, account_number: str
 
 
 @bp.route("/<string:account_number>/payments/reports", methods=["POST", "OPTIONS"])
-@cross_origin(origins="*", methods=["POST"])
+@cross_origin(methods=["POST"])
 @_jwt.requires_auth
 def post_account_purchase_report(account_number: str):
     """Create the account purchase report."""

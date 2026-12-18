@@ -37,6 +37,7 @@ def check_auth(
     business_identifier: str,
     account_id: str = None,
     corp_type_code: str = None,
+    allow_linking_key: bool = False,
     **kwargs,
 ):  # pylint: disable=unused-argument, too-many-branches, too-many-statements
     """Authorize the user for the business entity and return authorization response."""
@@ -89,8 +90,18 @@ def check_auth(
                 current_app.config.get("AUTH_API_ENDPOINT")
                 + f"entities/{business_identifier}/authorizations?expanded=true"
             )
+            additional_headers = (
+                {"Account-Linking-Key": user.linking_key} if allow_linking_key and user.linking_key else None
+            )
             auth_response = (
-                RestService.get(auth_url, bearer_token, AuthHeaderType.BEARER, ContentType.JSON).json() or {}
+                RestService.get(
+                    auth_url,
+                    bearer_token,
+                    AuthHeaderType.BEARER,
+                    ContentType.JSON,
+                    additional_headers=additional_headers,
+                ).json()
+                or {}
             )
 
             roles: list = auth_response.get("roles", [])
@@ -154,6 +165,22 @@ def get_account_admin_users(auth_account_id, use_service_account=False, **kwargs
         AuthHeaderType.BEARER,
         ContentType.JSON,
     ).json()
+
+
+def get_account_admin_emails(auth_account_id) -> list[str]:
+    """Return the emails of an org's active admins, read with the service account."""
+    response = RestService.get(
+        current_app.config.get("AUTH_API_ENDPOINT") + f"orgs/{auth_account_id}/members?status=ACTIVE&roles=ADMIN",
+        get_service_account_token(),
+        AuthHeaderType.BEARER,
+        ContentType.JSON,
+    ).json()
+    emails = []
+    for member in response.get("members") or []:
+        contacts = (member.get("user") or {}).get("contacts") or []
+        if contacts and (email := contacts[0].get("email")):
+            emails.append(email)
+    return emails
 
 
 def get_emails_with_keycloak_role(role: str) -> list[str]:

@@ -39,7 +39,7 @@ class Keycloak:
         """Determine whether or not the user is logged in."""
         return self._oidc.user_loggedin
 
-    def has_access(self, role="admin_view") -> bool:
+    def has_access(self, role="pay_admin_view") -> bool:
         """Determine whether or not the user is authorized to use the application. True if the user have role."""
         if not self._oidc.get_access_token():
             return False

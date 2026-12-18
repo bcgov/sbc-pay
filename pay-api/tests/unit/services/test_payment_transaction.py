@@ -22,6 +22,7 @@ from datetime import UTC, datetime
 from unittest.mock import patch
 
 import pytest
+from sbc_common_components.utils.enums import QueueMessageTypes
 
 from pay_api.exceptions import BusinessException
 from pay_api.models import CfsAccount, FeeSchedule, Invoice, Payment
@@ -653,7 +654,8 @@ def test_create_transaction_for_completed_nsf_payment(session):
     assert excinfo.value.code == Error.INVALID_PAYMENT_ID.name
 
 
-def test_patch_transaction_for_nsf_payment(session, monkeypatch):
+@pytest.mark.parametrize("pad_restricted", [False, True])
+def test_patch_transaction_for_nsf_payment(session, app, monkeypatch, pad_restricted):
     """Assert that the payment is saved to the table."""
     # Create a FAILED payment (NSF), then clone the payment to create another one for CC payment
     # Create a transaction and assert it's success.
@@ -664,6 +666,8 @@ def test_patch_transaction_for_nsf_payment(session, monkeypatch):
         payment_method_code="PAD",
         has_nsf_invoices=datetime.now(tz=UTC),
     ).save()
+    payment_account.restrict_pad = pad_restricted
+    payment_account.save()
     invoice_1 = factory_invoice(payment_account, total=100)
     invoice_1.save()
     factory_payment_line_item(invoice_id=invoice_1.id, fee_schedule_id=1).save()
@@ -697,9 +701,16 @@ def test_patch_transaction_for_nsf_payment(session, monkeypatch):
         return "1234567890", datetime.now(tz=UTC), 100.00
 
     monkeypatch.setattr("pay_api.services.direct_pay_service.DirectPayService.get_receipt", get_receipt)
+    monkeypatch.setitem(app.config, "PAD_NSF_NOTIFY_EMAILS", "rev@gov.bc.ca")
     txn = PaymentTransactionService.create_transaction_for_payment(payment_2.id, get_paybc_transaction_request())
-    txn = PaymentTransactionService.update_transaction(txn.id, pay_response_url="receipt_number=123451")
+    with (
+        patch("pay_api.services.payment_account.gcp_queue_publisher.publish_to_queue") as mock_publish,
+        patch("pay_api.services.payment_account.CFSService.update_site_receipt_method") as mock_receipt_method,
+    ):
+        txn = PaymentTransactionService.update_transaction(txn.id, pay_response_url="receipt_number=123451")
 
+    # A PAD-restricted account stays on PAD Stop in CAS.
+    assert mock_receipt_method.called is not pad_restricted
     assert txn.status_code == "COMPLETED"
     payment_2 = Payment.find_by_id(payment_2.id)
     assert payment_2.payment_status_code == "COMPLETED"
@@ -707,8 +718,111 @@ def test_patch_transaction_for_nsf_payment(session, monkeypatch):
     invoice_1 = Invoice.find_by_id(invoice_1.id)
     assert invoice_1.invoice_status_code == "PAID"
     cfs_account = CfsAccount.find_effective_by_payment_method(payment_account.id, PaymentMethod.PAD.value)
-    assert cfs_account.status == "ACTIVE"
+    assert cfs_account.status == CfsAccountStatus.ACTIVE.value
     assert payment_account.has_nsf_invoices is None
+    assert payment_account.payment_method == PaymentMethod.PAD.value
+
+    unlock_messages = [
+        c.args[0]
+        for c in mock_publish.call_args_list
+        if c.args[0].message_type == QueueMessageTypes.NSF_UNLOCK_ACCOUNT.value
+    ]
+    assert len(unlock_messages) == 1
+    assert unlock_messages[0].payload["additionalEmails"] == "rev@gov.bc.ca"
+    assert unlock_messages[0].payload["restrictPad"] is pad_restricted
+
+
+@pytest.mark.parametrize("cfs_amount_due, expected_status", [(0, "COMPLETED"), (30, "CREATED")])
+def test_patch_transaction_for_nsf_payment_settled_in_cfs(session, monkeypatch, cfs_amount_due, expected_status):
+    """Assert an NSF retry that PayBC charged less for completes only when CAS shows nothing due."""
+    # CAS applied a credit memo to part of the NSF balance, so PayBC charged 30 while pay-db expects 61.50.
+    inv_number_1 = "REG00001"
+    payment_account = factory_payment_account(
+        cfs_account_status=CfsAccountStatus.FREEZE.value,
+        payment_method_code="PAD",
+        has_nsf_invoices=datetime.now(tz=UTC),
+    ).save()
+    cfs_account_id = CfsAccount.find_effective_by_payment_method(payment_account.id, PaymentMethod.PAD.value).id
+    invoice_1 = factory_invoice(payment_account, total=31.50, cfs_account_id=cfs_account_id)
+    invoice_1.save()
+    factory_payment_line_item(invoice_id=invoice_1.id, fee_schedule_id=1).save()
+    factory_invoice_reference(invoice_1.id, invoice_number=inv_number_1).save()
+
+    nsf_charge_invoice = factory_invoice(
+        payment_account, total=30, payment_method_code=PaymentMethod.CC.value, cfs_account_id=cfs_account_id
+    )
+    nsf_charge_invoice.save()
+    factory_payment_line_item(invoice_id=nsf_charge_invoice.id, fee_schedule_id=1).save()
+    factory_invoice_reference(nsf_charge_invoice.id, invoice_number=inv_number_1).save()
+
+    factory_payment(
+        payment_status_code="FAILED",
+        payment_account_id=payment_account.id,
+        invoice_number=inv_number_1,
+        invoice_amount=31.50,
+        payment_method_code=PaymentMethod.PAD.value,
+    ).save()
+    payment_2 = factory_payment(
+        payment_status_code="CREATED",
+        payment_account_id=payment_account.id,
+        invoice_number=inv_number_1,
+        invoice_amount=61.50,
+        payment_method_code=PaymentMethod.CC.value,
+    )
+    payment_2.save()
+
+    def get_receipt(cls, payment_account, pay_response_url: str, invoice_reference):  # pylint: disable=unused-argument; mocks of library methods
+        return "1234567890", datetime.now(tz=UTC), 30.00
+
+    monkeypatch.setattr("pay_api.services.direct_pay_service.DirectPayService.get_receipt", get_receipt)
+    txn = PaymentTransactionService.create_transaction_for_payment(payment_2.id, get_paybc_transaction_request())
+    with patch(
+        "pay_api.services.payment_transaction.CFSService.get_invoice", return_value={"amount_due": cfs_amount_due}
+    ):
+        txn = PaymentTransactionService.update_transaction(txn.id, pay_response_url="receipt_number=123451")
+
+    payment_2 = Payment.find_by_id(payment_2.id)
+    assert payment_2.payment_status_code == expected_status
+    cfs_account = CfsAccount.find_effective_by_payment_method(payment_account.id, PaymentMethod.PAD.value)
+    if expected_status == "COMPLETED":
+        assert payment_2.invoice_amount == 30
+        assert cfs_account.status == CfsAccountStatus.ACTIVE.value
+        assert payment_account.has_nsf_invoices is None
+    else:
+        assert payment_2.invoice_amount == 61.50
+        assert cfs_account.status == CfsAccountStatus.FREEZE.value
+
+
+def test_patch_transaction_settled_in_cfs_for_active_account(session, monkeypatch):
+    """Assert a lower PayBC charge completes for any account when CAS shows nothing due, not only NSF."""
+    inv_number = "REG00002"
+    payment_account = factory_payment_account(payment_method_code="PAD").save()
+    cfs_account_id = CfsAccount.find_effective_by_payment_method(payment_account.id, PaymentMethod.PAD.value).id
+    invoice = factory_invoice(payment_account, total=61.50, cfs_account_id=cfs_account_id)
+    invoice.save()
+    factory_payment_line_item(invoice_id=invoice.id, fee_schedule_id=1).save()
+    factory_invoice_reference(invoice.id, invoice_number=inv_number).save()
+    payment = factory_payment(
+        payment_status_code="CREATED",
+        payment_account_id=payment_account.id,
+        invoice_number=inv_number,
+        invoice_amount=61.50,
+        payment_method_code=PaymentMethod.CC.value,
+    )
+    payment.save()
+
+    def get_receipt(cls, payment_account, pay_response_url: str, invoice_reference):  # pylint: disable=unused-argument; mocks of library methods
+        return "1234567890", datetime.now(tz=UTC), 30.00
+
+    monkeypatch.setattr("pay_api.services.direct_pay_service.DirectPayService.get_receipt", get_receipt)
+    txn = PaymentTransactionService.create_transaction_for_payment(payment.id, get_paybc_transaction_request())
+    with patch("pay_api.services.payment_transaction.CFSService.get_invoice", return_value={"amount_due": 0}):
+        PaymentTransactionService.update_transaction(txn.id, pay_response_url="receipt_number=123451")
+
+    payment = Payment.find_by_id(payment.id)
+    assert payment.payment_status_code == "COMPLETED"
+    assert payment.invoice_amount == 30
+    assert Invoice.find_by_id(invoice.id).invoice_status_code == InvoiceStatus.PAID.value
 
 
 def test_patch_transaction_for_eft_overdue(session, monkeypatch):

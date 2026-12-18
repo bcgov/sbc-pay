@@ -32,17 +32,20 @@ from pay_api.models import DistributionCode as DistributionCodeModel
 from pay_api.models import FeeSchedule as FeeScheduleModel
 from pay_api.models import Invoice as InvoiceModel
 from pay_api.models import InvoiceReference as InvoiceReferenceModel
+from pay_api.models import NonSufficientFunds as NonSufficientFundsModel
 from pay_api.models import Payment as PaymentModel
 from pay_api.models import PaymentAccount as PaymentAccountModel
 from pay_api.models import PaymentLineItem as PaymentLineItemModel
 from pay_api.models import Receipt as ReceiptModel
 from pay_api.services import gcp_queue_publisher
 from pay_api.services.cfs_service import CFSService
+from pay_api.services.email_service import send_receipt_notification
 from pay_api.services.gcp_queue_publisher import QueueMessage
 from pay_api.services.non_sufficient_funds import NonSufficientFundsService
+from pay_api.services.payment_link import PaymentLinkService
 from pay_api.services.payment_transaction import PaymentTransaction as PaymentTransactionService
 from pay_api.utils.auth_event import AuthEvent, LockAccountDetails
-from pay_api.utils.constants import RECEIPT_METHOD_PAD_STOP
+from pay_api.utils.constants import PAD_RESTRICT_REASON_CODES, RECEIPT_METHOD_PAD_STOP
 from pay_api.utils.enums import (
     CfsAccountStatus,
     InvoiceReferenceStatus,
@@ -55,14 +58,7 @@ from pay_api.utils.enums import (
 )
 from pay_api.utils.util import generate_consolidated_transaction_number, get_topic_for_corp_type
 from pay_queue import config
-from pay_queue.enums import (
-    Column,
-    ReceiptMethod,
-    RecordType,
-    SourceTransaction,
-    Status,
-    TargetTransaction,
-)
+from pay_queue.enums import Column, RecordType, SourceTransaction, Status, TargetTransaction
 from pay_queue.services.email_service import EmailParams, send_error_email
 from pay_queue.util import get_object_from_bucket_folder
 
@@ -217,9 +213,19 @@ def _save_payment(  # pylint: disable=too-many-arguments
     payment.payment_system_code = pay_service.get_payment_system_code()
     payment.invoice_number = inv_number
     payment.invoice_amount = invoice_amount
-    if payment_account is None and current_app.config.get("SKIP_EXCEPTION_FOR_TEST_ENVIRONMENT"):
-        current_app.logger.warning("Payment account not found for invoice number %s skipping creation", inv_number)
-        return
+    if payment_account is None:
+        if current_app.config.get("SKIP_EXCEPTION_FOR_TEST_ENVIRONMENT"):
+            current_app.logger.warning("Payment account not found for invoice number %s skipping creation", inv_number)
+            return
+        # Without this the failure surfaces as an AttributeError on the line below, which says
+        # nothing about which row is at fault.
+        raise Exception(  # pylint: disable=broad-exception-raised
+            f"No payment account found for CFS account {_get_row_value(row, Column.CUSTOMER_ACC)}. "
+            f"Record type: {_get_row_value(row, Column.RECORD_TYPE)}, "
+            f"source transaction: {receipt_number}, invoice number: {inv_number}. "
+            "The CFS account either does not exist, or was not in ACTIVE/FREEZE/INACTIVE status "
+            "(for example PENDING_PAD_ACTIVATION) when the file was processed."
+        )
     payment.payment_account_id = payment_account.id
     payment.payment_date = payment_date
     payment.paid_amount = paid_amount
@@ -359,6 +365,7 @@ def _process_file_content(
 
         # Commit the transaction and process next row.
         db.session.commit()
+        _notify_settled_invoices()
 
     # Create payment records for lines other than PAD
     try:
@@ -446,7 +453,20 @@ def _process_consolidated_invoices(row, error_messages: list[dict[str, any]]) ->
         ):
             current_app.logger.info("NOT PAID. NSF identified.")
             # NSF Condition. Publish to account events for NSF.
-            if _process_failed_payments(row):
+            try:
+                should_lock, adjustment_failed = _process_failed_payments(row, error_messages)
+            except Exception as e:  # NOQA # pylint: disable=broad-except
+                # Nothing is committed yet, so roll back the whole row.
+                db.session.rollback()
+                _csv_error_handling(
+                    row,
+                    f"NSF processing failed for invoice {inv_number}. PAD may already be stopped in CAS. "
+                    "To retry, delete the FAILED payment for this invoice number and reprocess the row.",
+                    error_messages,
+                    e,
+                )
+                return True
+            if should_lock:
                 # Send mailer and account events to update status and send email notification
                 AuthEvent.publish_lock_account_event(
                     LockAccountDetails(
@@ -462,6 +482,7 @@ def _process_consolidated_invoices(row, error_messages: list[dict[str, any]]) ->
                         reversal_reason=_get_row_value(row, Column.REVERSAL_REASON_DESC),
                     ),
                 )
+            has_errors = adjustment_failed
         else:
             error_msg = f"Target Transaction Type is received as {target_txn} for PAD, and cannot process {row}."
             has_errors = True
@@ -614,10 +635,24 @@ def _process_credit_on_invoices(row, error_messages: list[dict[str, any]]) -> bo
                 "Partially PAID using credit memo. Ignoring as the credit memo payment is already captured.",
             )
         else:
-            error_msg = f"Target Transaction status is received as {target_txn_status} for CMAP, and cannot process."
+            error_msg = (
+                f"Target Transaction status is received as '{target_txn_status}' for CMAP "
+                f"(original {_get_row_value(row, Column.TARGET_TXN_ORIGINAL)}, "
+                f"outstanding {_get_row_value(row, Column.TARGET_TXN_OUTSTANDING)}), and cannot process."
+            )
             has_errors = True
             _csv_error_handling(row, error_msg, error_messages)
     return has_errors
+
+
+_PENDING_RECEIPTS = "receipt_notifications"
+
+
+def _notify_settled_invoices():
+    """Send receipt notifications for the invoices committed by the last commit."""
+    for invoice_id in db.session.info.pop(_PENDING_RECEIPTS, []):
+        if invoice := InvoiceModel.find_by_id(invoice_id):
+            send_receipt_notification(invoice)
 
 
 def _process_paid_invoices(inv_references, row):
@@ -646,6 +681,10 @@ def _process_paid_invoices(inv_references, row):
             inv_ref.id,
             inv_ref.invoice_id,
         )
+        # Refunded before CAS settled it, the refund credit memo is the customer's money back.
+        if inv.invoice_status_code == InvoiceStatus.CREDITED.value:
+            current_app.logger.info("Invoice %s was refunded before it was settled, keeping it CREDITED.", inv.id)
+            continue
 
         inv.invoice_status_code = InvoiceStatus.PAID.value
         inv.payment_date = receipt_date
@@ -657,10 +696,23 @@ def _process_paid_invoices(inv_references, row):
         receipt.invoice_id = inv.id
         receipt.receipt_number = receipt_number
         db.session.add(receipt)
-        # Publish to the queue if it's an Online Banking payment
+        # Hold the id until the caller commits, so a row that rolls back never gets a receipt.
+        db.session.info.setdefault(_PENDING_RECEIPTS, []).append(inv.id)
+        # Publish to the queue if it's an Online Banking payment. (Regular PAD publishes at
+        # create-time via PadService.complete_post_invoice; nothing extra here for it.)
+        # Express-checkout PAD (identified by presence of an invoice_payment_links row) has its
+        # create-time publish suppressed in PadService.complete_post_invoice; the drain job
+        # (ExpressCheckoutPadNotifyTask) publishes once the CAS reversal window elapses.
         if inv.payment_method_code == PaymentMethod.ONLINE_BANKING.value:
             current_app.logger.info("Publishing payment event for OB. Invoice : %s", inv.id)
             _publish_payment_event(inv)
+        elif inv.payment_method_code == PaymentMethod.PAD.value and PaymentLinkService.is_express_checkout_invoice(
+            inv.id
+        ):
+            current_app.logger.info(
+                "Holding partner publish for express-checkout PAD invoice %s until reversal window elapses.",
+                inv.id,
+            )
 
 
 def _process_partial_paid_invoices(inv_ref: InvoiceReferenceModel, row):
@@ -691,8 +743,8 @@ def _process_partial_paid_invoices(inv_ref: InvoiceReferenceModel, row):
     db.session.add(receipt)
 
 
-def _process_failed_payments(row):
-    """Handle failed payments."""
+def _process_failed_payments(row, error_messages: list[dict[str, any]]) -> tuple[bool, bool]:
+    """Handle failed payments. Return (should_lock, adjustment_failed)."""
     # 1. Check if there is an NSF record for this account, if there isn't, proceed.
     # 2. SET cfs_account status to FREEZE.
     # 3. Call CFS API to stop further PAD on this account.
@@ -704,34 +756,7 @@ def _process_failed_payments(row):
     payment_account = _get_payment_account(row)
     payment_account = PaymentAccountModel.find_by_auth_account_id(payment_account.auth_account_id)
 
-    # If there is a FAILED payment record for this; it means it's a duplicate event. Ignore it.
-    payment = PaymentModel.find_payment_by_invoice_number_and_status(inv_number, PaymentStatus.FAILED.value)
-    if payment:
-        current_app.logger.info("Ignoring duplicate NSF message for invoice : %s ", inv_number)
-        return False
-    # If there is an NSF row, it means it's a duplicate NSF event. Ignore it.
-    if NonSufficientFundsService.exists_for_invoice_number(inv_number):
-        current_app.logger.info(
-            "Ignoring duplicate NSF event for account: %s ",
-            payment_account.auth_account_id,
-        )
-        return False
-
-    # Set CFS Account Status.
-    cfs_account = CfsAccountModel.find_effective_by_payment_method(payment_account.id, PaymentMethod.PAD.value)
-    is_already_frozen = cfs_account.status == CfsAccountStatus.FREEZE.value
-    current_app.logger.info("setting payment account id : %s status as FREEZE", payment_account.id)
-    cfs_account.status = CfsAccountStatus.FREEZE.value
-    payment_account.has_nsf_invoices = datetime.now(tz=UTC)
-    # Call CFS to stop any further PAD transactions on this account.
-    CFSService.update_site_receipt_method(cfs_account, receipt_method=RECEIPT_METHOD_PAD_STOP)
-    if is_already_frozen:
-        current_app.logger.info(
-            "Ignoring NSF message for invoice : %s as the account is already FREEZE",
-            inv_number,
-        )
-        return False
-    # Find the invoice_reference for this invoice and mark it as ACTIVE.
+    # The invoices this reversal undoes: the ones the PAD payment marked as paid (COMPLETED references).
     inv_references: list[InvoiceReferenceModel] = (
         db.session.query(InvoiceReferenceModel)
         .filter(InvoiceReferenceModel.status_code == InvoiceReferenceStatus.COMPLETED.value)
@@ -739,8 +764,47 @@ def _process_failed_payments(row):
         .all()
     )
 
-    # Update status to ACTIVE, if it was marked COMPLETED
-    for inv_reference in inv_references:
+    # A FAILED payment or an NSF row means this number was returned before. That is a duplicate only if
+    # nothing on the number is marked paid any more. CAS re-debits returned invoices: when a re-debit is
+    # reported paid the references go back to COMPLETED, and a return after that is a new return.
+    returned_before = bool(
+        PaymentModel.find_payment_by_invoice_number_and_status(inv_number, PaymentStatus.FAILED.value)
+    ) or NonSufficientFundsService.exists_for_invoice_number(inv_number)
+    if returned_before and not inv_references:
+        current_app.logger.info(
+            "Ignoring duplicate NSF message for invoice %s, account %s",
+            inv_number,
+            payment_account.auth_account_id,
+        )
+        return False, False
+    # Skip invoices that were fully refunded and whose refund credit memo is still unused. CAS applies that credit
+    # memo to the reversed invoice automatically, so nothing is owed for them; an NSF would charge the customer
+    # for a filing they were refunded. Checked before freezing the account, so a skip has no side effects.
+    # If every invoice was refunded, ignore the reversal (no freeze, no NSF fee, no lock). Otherwise run the NSF
+    # flow for the invoices that weren't refunded.
+    unrefunded_inv_references = [ref for ref in inv_references if not _is_refunded_to_unused_credit_memo(ref)]
+    if inv_references and not unrefunded_inv_references:
+        current_app.logger.warning(
+            "Ignoring NSF message for invoice : %s as all its invoices were refunded",
+            inv_number,
+        )
+        return False, False
+
+    # Set CFS Account Status.
+    cfs_account = CfsAccountModel.find_effective_by_payment_method(payment_account.id, PaymentMethod.PAD.value)
+    is_already_frozen = cfs_account.status == CfsAccountStatus.FREEZE.value
+    current_app.logger.info("setting payment account id : %s status as FREEZE", payment_account.id)
+    cfs_account.status = CfsAccountStatus.FREEZE.value
+    payment_account.has_nsf_invoices = datetime.now(tz=UTC)
+    reason_code = (_get_row_value(row, Column.REVERSAL_REASON_CODE) or "").strip().upper()
+    if reason_code in PAD_RESTRICT_REASON_CODES:
+        current_app.logger.info("Return reason '%s' for account %s, restricting PAD", reason_code, payment_account.id)
+        payment_account.restrict_pad = True
+    # Call CFS to stop any further PAD transactions on this account.
+    CFSService.update_site_receipt_method(cfs_account, receipt_method=RECEIPT_METHOD_PAD_STOP)
+
+    # Mark the invoices that weren't refunded as unpaid again. Refunded invoices are left as they are.
+    for inv_reference in unrefunded_inv_references:
         inv_reference.status_code = InvoiceReferenceStatus.ACTIVE.value
         # Find receipt and delete it.
         receipt: ReceiptModel = ReceiptModel.find_by_invoice_id_and_receipt_number(invoice_id=inv_reference.invoice_id)
@@ -751,12 +815,56 @@ def _process_failed_payments(row):
         invoice.invoice_status_code = InvoiceStatus.SETTLEMENT_SCHEDULED.value
         invoice.paid = 0
 
+    # No new NSF fee when the account is already frozen (another number was returned in the same freeze), or
+    # when this number was returned before and CAS re-debited it (its first return already raised the fee).
+    # The invoices above still have to be reverted, otherwise they stay PAID and drop out of every collection path.
+    if is_already_frozen or returned_before:
+        # NSF balance (NonSufficientFundsService) only includes invoice numbers with a non_sufficient_funds row.
+        # Without it these reverted invoices are owed but not shown, so the account unlocks after paying less.
+        # No fee invoice here, so point at one of the returned invoices (as eft_statement_due_task does).
+        # One row per number is enough: the balance query groups by invoice.
+        if unrefunded_inv_references and not NonSufficientFundsService.exists_for_invoice_number(inv_number):
+            NonSufficientFundsModel(
+                invoice_id=unrefunded_inv_references[0].invoice_id,
+                invoice_number=inv_number,
+                cfs_account=cfs_account.cfs_account,
+                description=_get_row_value(row, Column.REVERSAL_REASON_DESC),
+            ).flush()
+        current_app.logger.info(
+            "Reverted the invoices for %s without raising a new NSF fee (already frozen: %s, returned before: %s)",
+            inv_number,
+            is_already_frozen,
+            returned_before,
+        )
+        # An account that was unlocked in between is frozen again above, so it has to be locked again.
+        return not is_already_frozen, False
+
     # Create an invoice for NSF for this account
     reason_description = _get_row_value(row, Column.REVERSAL_REASON_DESC)
     invoice = _create_nsf_invoice(cfs_account, inv_number, payment_account, reason_description)
-    # Adjust CFS invoice
-    CFSService.add_nsf_adjustment(cfs_account=cfs_account, inv_number=inv_number, amount=invoice.total)
-    return True
+    db.session.commit()
+    # Adjust CFS invoice. A failure here must not stop the lock.
+    try:
+        CFSService.add_nsf_adjustment(cfs_account=cfs_account, inv_number=inv_number, amount=invoice.total)
+    except Exception as e:  # NOQA # pylint: disable=broad-except
+        _csv_error_handling(
+            row,
+            f"NSF adjustment of {invoice.total} failed in CFS for invoice {inv_number}. "
+            "Add the adjustment in CAS manually.",
+            error_messages,
+            e,
+        )
+        return True, True
+    return True, False
+
+
+def _is_refunded_to_unused_credit_memo(inv_reference: InvoiceReferenceModel) -> bool:
+    """Return True if the invoice was fully refunded to a credit memo that CAS hasn't applied yet."""
+    invoice = InvoiceModel.find_by_id(inv_reference.invoice_id)
+    if not invoice.refund or invoice.refund < invoice.total:
+        return False
+    credit_memos = CreditModel.query.filter_by(created_invoice_id=invoice.id, is_credit_memo=True).all()
+    return sum(credit.remaining_amount for credit in credit_memos) >= invoice.total
 
 
 def _create_credit_records(csv_content: str):
@@ -876,18 +984,12 @@ def _fetch_credit_memo_payment_method(credit, cfs_account_pad, cfs_account_ob, c
 
 
 def _calculate_receipt_applied_amount(receipt: dict) -> Decimal:
-    """Calculate the applied amount from a receipt."""
-    receipt_amount = Decimal(str(receipt.get("receipt_amount")))
-    invoices = receipt.get("invoices", [])
+    """Calculate the applied amount from a receipt.
 
-    if (
-        receipt.get("payment_method") == ReceiptMethod.ONLINE_BANKING.value
-        and not invoices
-        and receipt.get("unapplied_amount") == 0
-    ):
-        return receipt_amount
-
-    return sum((Decimal(str(invoice.get("amount_applied"))) for invoice in invoices), Decimal("0"))
+    Only the invoices listed on the receipt count as applied. Do not infer "applied" from unapplied_amount: CFS reports
+    0 for an on-account receipt that no invoice has used (ONAC), and negative values for others.
+    """
+    return sum((Decimal(str(invoice.get("amount_applied"))) for invoice in receipt.get("invoices", [])), Decimal("0"))
 
 
 def _fetch_receipt_pad_then_ob(credit, cfs_account_pad, cfs_account_ob):
@@ -995,7 +1097,8 @@ def _validate_account(inv: InvoiceModel, row: dict[str, str]):
 
 def _publish_payment_event(inv: InvoiceModel):
     """Publish payment message to the queue."""
-    payload = PaymentTransactionService.create_event_payload(invoice=inv, status_code=PaymentStatus.COMPLETED.value)
+    status_code = PaymentStatus.COMPLETED.value
+    payload = PaymentTransactionService.create_event_payload(invoice=inv, status_code=status_code)
     try:
         gcp_queue_publisher.publish_to_queue(
             QueueMessage(
@@ -1004,8 +1107,15 @@ def _publish_payment_event(inv: InvoiceModel):
                 payload=payload,
                 topic=get_topic_for_corp_type(inv.corp_type_code),
                 corp_type=inv.corp_type_code,
+                attributes={
+                    "statusCode": status_code,
+                    "corpTypeCode": inv.corp_type_code,
+                    "paymentMethod": inv.payment_method_code,
+                },
             ),
         )
+        # Stamp partner_notified_at on the express-checkout link row (no-op otherwise).
+        PaymentLinkService.stamp_partner_notified(inv.id)
     except Exception as e:  # NOQA pylint: disable=broad-except
         current_app.logger.error(e)
         current_app.logger.warning("Notification to Queue failed for the Payment Event - %s", payload)
@@ -1105,14 +1215,15 @@ def _create_nsf_invoice(
         created_on=datetime.now(),
         created_by="SYSTEM",
     )
-    invoice = invoice.save()
+    # Committed by the caller.
+    invoice = invoice.flush()
 
-    NonSufficientFundsService.save_non_sufficient_funds(
+    NonSufficientFundsModel(
         invoice_id=invoice.id,
         invoice_number=inv_number,
         cfs_account=cfs_account.cfs_account,
         description=reason_description,
-    )
+    ).flush()
 
     distribution: DistributionCodeModel = DistributionCodeModel.find_by_active_for_fee_schedule(
         fee_schedule.fee_schedule_id,
@@ -1131,7 +1242,7 @@ def _create_nsf_invoice(
         service_fees=0,
         fee_distribution_id=distribution.distribution_code_id if distribution else 1,
     )
-    line_item.save()
+    line_item.flush()
 
     inv_ref: InvoiceReferenceModel = InvoiceReferenceModel(
         invoice_id=invoice.id,
@@ -1141,7 +1252,7 @@ def _create_nsf_invoice(
         ).reference_number,
         status_code=InvoiceReferenceStatus.ACTIVE.value,
     )
-    inv_ref.save()
+    inv_ref.flush()
 
     return invoice
 

@@ -45,7 +45,7 @@ from pay_api.services.statement import Statement
 from pay_api.services.statement_settings import StatementSettings
 from pay_api.utils.constants import RECEIPT_METHOD_PAD_DAILY, RECEIPT_METHOD_PAD_STOP
 from pay_api.utils.dataclasses import AccountUnlockEvent, PaymentInfoChangeEvent, PaymentMethodChangeEvent
-from pay_api.utils.enums import CfsAccountStatus, PaymentMethod, PaymentSystem, QueueSources, StatementFrequency
+from pay_api.utils.enums import CfsAccountStatus, PaymentMethod, PaymentSystem, QueueSources, Scope, StatementFrequency
 from pay_api.utils.errors import Error
 from pay_api.utils.user_context import UserContext, user_context
 from pay_api.utils.util import (
@@ -71,6 +71,27 @@ class PaymentDetails:
     previous_payment: str = None
 
 
+@dataclass(frozen=True)
+class AccountNotificationRule:
+    """What a system-sent account notification needs before it goes out."""
+
+    message_type: QueueMessageTypes
+    required_payment_method: str | None = None
+    allowed_data_keys: frozenset[str] = frozenset()
+
+
+# Notifications send_account_notification may queue, keyed by the type the caller passes.
+ACCOUNT_NOTIFICATIONS: dict[str, AccountNotificationRule] = {
+    # A product stops taking online banking (STRR first, #35032): sent once the account is on credit card.
+    # productCode names the product that dropped it.
+    QueueMessageTypes.ONLINE_BANKING_REMOVED.name: AccountNotificationRule(
+        message_type=QueueMessageTypes.ONLINE_BANKING_REMOVED,
+        required_payment_method=PaymentMethod.DIRECT_PAY.value,
+        allowed_data_keys=frozenset({"productCode"}),
+    ),
+}
+
+
 class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-public-methods
     """Service to manage Payment Account model related operations."""
 
@@ -85,6 +106,9 @@ class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-
         self.bank_account_number: str = None
         self.cfs_account_id: int = None
         self.cfs_account_status: str = None
+        # Set by update() under scope=cfs_account so asdict() surfaces the
+        # provisioned CFS account (its method may differ from the account default).
+        self._cfs_payment_method_override: str = None
 
     @property
     def _dao(self):
@@ -97,7 +121,11 @@ class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-
         self.__dao = value
         if not hasattr(self.__dao, "id"):
             return
-        cfs_account = CfsAccountModel.find_effective_by_payment_method(self.__dao.id, self.__dao.payment_method)
+        self._populate_cfs_details(self.__dao.payment_method)
+
+    def _populate_cfs_details(self, payment_method: str) -> None:
+        """Populate cfs_* fields from the effective CFS account for the given payment method."""
+        cfs_account = CfsAccountModel.find_effective_by_payment_method(self.__dao.id, payment_method)
         if not cfs_account:
             return
         self.cfs_account: str = cfs_account.cfs_account
@@ -136,7 +164,7 @@ class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-
         return self._dao.flush()
 
     @classmethod
-    def create(cls, account_request: dict[str, Any] = None, is_sandbox: bool = False) -> PaymentAccount:
+    def create(cls, account_request: dict[str, Any] = None) -> PaymentAccount:
         """Create new payment account record."""
         current_app.logger.debug("<create payment account")
         auth_account_id = account_request.get("accountId")
@@ -146,7 +174,7 @@ class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-
 
         account = PaymentAccountModel()
 
-        PaymentAccount._save_account(account_request, account, is_sandbox)
+        PaymentAccount._save_account(account_request, account)
         PaymentAccount._persist_default_statement_frequency(account.id)
         PaymentAccount._check_and_update_statement_notifications(account)
 
@@ -259,7 +287,7 @@ class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-
         cls,
         account_request: dict[str, any],
         payment_account: PaymentAccountModel,
-        is_sandbox: bool = False,
+        scope: Scope = None,
     ):
         """Update and save payment account and CFS account model."""
         # pylint:disable=cyclic-import, import-outside-toplevel
@@ -268,10 +296,19 @@ class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-
         previous_payment = payment_account.payment_method
         payment_account.auth_account_id = str(account_request.get("accountId"))
 
-        # If the payment method is CC, set the payment_method as DIRECT_PAY
-        if payment_method := get_str_by_path(account_request, "paymentInfo/methodOfPayment"):
-            cls._check_and_handle_payment_method(payment_account, payment_method)
+        # Requested payment method from the request. Kept separate from
+        # `payment_account.payment_method` so scope=cfs_account can provision the
+        # CfsAccount for this method without stamping it as the account default.
+        payment_method = get_str_by_path(account_request, "paymentInfo/methodOfPayment")
 
+        # Covers both switching to PAD and updating bank details.
+        if payment_method == PaymentMethod.PAD.value and payment_account.restrict_pad:
+            raise BusinessException(Error.PAD_PAYMENT_METHOD_RESTRICTED)
+
+        # Skip stamping the account's default under scope=cfs_account
+        # (invoice-only provisioning — see express-checkout).
+        if scope != Scope.CFS_ACCOUNT and payment_method:
+            cls._check_and_handle_payment_method(payment_account, payment_method)
             payment_account.payment_method = payment_method
             cls._handle_bcol_updates(payment_account, account_request, payment_method)
 
@@ -303,7 +340,7 @@ class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-
             pay_system = PaymentSystemFactory.create_from_payment_method(payment_method=payment_method)
             details = PaymentDetails(
                 account_request,
-                is_sandbox,
+                current_app.config.get("ENVIRONMENT_NAME") == "sandbox",
                 pay_system,
                 payment_account,
                 payment_info,
@@ -324,11 +361,9 @@ class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-
 
     @classmethod
     def _handle_payment_details(cls, details: PaymentDetails):
-        # pylint: disable=too-many-arguments
+        target_payment_method = details.pay_system.get_payment_method_code()
         cfs_account = (
-            CfsAccountModel.find_effective_by_payment_method(
-                details.payment_account.id, details.payment_account.payment_method
-            )
+            CfsAccountModel.find_effective_by_payment_method(details.payment_account.id, target_payment_method)
             if details.payment_account.id
             else None
         )
@@ -338,7 +373,7 @@ class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-
                     identifier=details.payment_account.auth_account_id,
                     contact_info=details.account_request.get("contactInfo"),
                     payment_info=details.account_request.get("paymentInfo"),
-                    payment_method=details.payment_account.payment_method,
+                    payment_method=target_payment_method,
                 )
                 if cfs_account:
                     cfs_account.payment_account = details.payment_account
@@ -347,7 +382,7 @@ class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-
                 ActivityLogPublisher.publish_payment_info_change_event(
                     PaymentInfoChangeEvent(
                         account_id=details.payment_account.auth_account_id,
-                        payment_method=details.payment_account.payment_method,
+                        payment_method=target_payment_method,
                         source=QueueSources.PAY_API.value,
                     )
                 )
@@ -402,8 +437,13 @@ class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-
     def _update_pad_activation_date(cls, cfs_account: CfsAccountModel, details: PaymentDetails):
         """Update PAD activation date."""
         is_pad = details.payment_account.payment_method == PaymentMethod.PAD.value
-        # If the account is created for sandbox env, then set the status to ACTIVE and set pad activation time to now
+        # Sandbox: activate a pending PAD record now (new or copied from prod); leave inactive/frozen ones untouched.
         if is_pad and details.is_sandbox:
+            if cfs_account.status not in (
+                CfsAccountStatus.PENDING.value,
+                CfsAccountStatus.PENDING_PAD_ACTIVATION.value,
+            ):
+                return
             cfs_account.status = CfsAccountStatus.ACTIVE.value
             details.payment_account.pad_activation_date = datetime.now(tz=UTC)
         # override payment method for since pad has 3 days wait period
@@ -456,19 +496,30 @@ class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-
         account_fee.save()
 
     @classmethod
-    def update(cls, auth_account_id: str, account_request: dict[str, Any]) -> PaymentAccount:
+    def update(cls, auth_account_id: str, account_request: dict[str, Any], scope: Scope = None) -> PaymentAccount:
         """Create or update payment account record."""
         current_app.logger.debug("<update payment account")
         try:
             # future: need to use for_update for this, as the account may be updated by another thread.
             account = PaymentAccountModel.find_by_auth_account_id(auth_account_id)
-            PaymentAccount._save_account(account_request, account)
+            PaymentAccount._save_account(account_request, account, scope=scope)
         except ServiceUnavailableException as e:
             current_app.logger.error(e)
             raise
 
+        result = cls.find_by_id(account.id)
+
+        # Under scope=cfs_account the account's default payment_method is intentionally
+        # unchanged; populate cfs_* from the just-provisioned method so the response
+        # (and the resource's ACCEPTED/OK check) reflects it.
+        if scope == Scope.CFS_ACCOUNT:
+            requested_method = get_str_by_path(account_request, "paymentInfo/methodOfPayment")
+            if requested_method:
+                result._cfs_payment_method_override = requested_method  # pylint:disable=protected-access
+                result._populate_cfs_details(requested_method)  # pylint:disable=protected-access
+
         current_app.logger.debug(">update payment account")
-        return cls.find_by_id(account.id)
+        return result
 
     @staticmethod
     def _get_payment_based_on_pad_activation(account: PaymentAccountModel, previous_payment: str) -> tuple[str, str]:
@@ -514,7 +565,9 @@ class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-
     def find_account(cls, authorization: dict[str, Any]) -> PaymentAccount | None:
         """Find payment account by corp number, corp type and payment system code."""
         current_app.logger.debug("<find_payment_account")
-        auth_account_id: str = get_str_by_path(authorization, "account/id")
+        auth_account_id: str = get_str_by_path(authorization, "account/paymentAccountId") or get_str_by_path(
+            authorization, "account/id"
+        )
         return PaymentAccount.find_by_auth_account_id(auth_account_id)
 
     @classmethod
@@ -591,8 +644,11 @@ class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-
         user: UserContext = kwargs["user"]
         account_schema = PaymentAccountSchema()
         d = account_schema.dump(self._dao)
+        # Under scope=cfs_account the request-driven method wins over the (unchanged)
+        # account default so the caller sees the CFS account they just provisioned.
+        effective_method = self._cfs_payment_method_override or self.payment_method
         # Add cfs account values based on role and payment method. For system roles, return bank details.
-        is_cfs_payment_method = self.payment_method in (
+        is_cfs_payment_method = effective_method in (
             PaymentMethod.PAD.value,
             PaymentMethod.ONLINE_BANKING.value,
             PaymentMethod.EFT.value,
@@ -606,7 +662,7 @@ class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-
             # Future - open this up for all payment methods, include a list.
             cfs_info = CfsAccountModel.find_effective_by_payment_method(
                 self.id,
-                PaymentMethod.PAD.value if is_future_pad else self.payment_method,
+                PaymentMethod.PAD.value if is_future_pad else effective_method,
             )
             cfs_account = {
                 "cfsAccountNumber": cfs_info.cfs_account,
@@ -686,6 +742,7 @@ class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-
                     "receiptNumber": receipt_info["receiptNumber"],
                     "paymentMethodDescription": receipt_info["paymentMethodDescription"],
                     "invoice": receipt_info["invoice"],
+                    "restrictPad": bool(self.restrict_pad),
                 }
             )
         if event_type == QueueMessageTypes.PAD_ACCOUNT_CREATE.value:
@@ -704,15 +761,20 @@ class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-
         """Unlock frozen accounts."""
         pay_account = PaymentAccountModel.find_by_id(payment_account_id)
         unlocked = False
+        additional_emails = None
         if pay_account.has_nsf_invoices:
             current_app.logger.info(f"Unlocking PAD Frozen Account {pay_account.auth_account_id}")
             cfs_account = CfsAccountModel.find_effective_by_payment_method(pay_account.id, PaymentMethod.PAD.value)
-            CFSService.update_site_receipt_method(cfs_account, receipt_method=RECEIPT_METHOD_PAD_DAILY)
+            # A PAD-restricted account stays on PAD Stop in CAS; the user picks a new payment method.
+            if not pay_account.restrict_pad:
+                CFSService.update_site_receipt_method(cfs_account, receipt_method=RECEIPT_METHOD_PAD_DAILY)
             pay_account.has_nsf_invoices = None
             pay_account.save()
             cfs_account.status = CfsAccountStatus.ACTIVE.value
             cfs_account.save()
             unlocked = True
+            # BCROS Revenue gets the NSF lock email; tell them it's repaid so collections stop.
+            additional_emails = current_app.config.get("PAD_NSF_NOTIFY_EMAILS")
         elif pay_account.has_overdue_invoices:
             # Reverse original invoices here, because users can still cancel out of CC payment process and pay via EFT.
             # Note we do the opposite of this in the EFT task, but at a smaller scale (one invoice at a time.)
@@ -737,6 +799,8 @@ class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-
         payload = pay_account_service.create_account_event_payload(
             QueueMessageTypes.NSF_UNLOCK_ACCOUNT.value, receipt_info=receipt_info
         )
+        if additional_emails:
+            payload["additionalEmails"] = additional_emails
 
         try:
             gcp_queue_publisher.publish_to_queue(
@@ -815,3 +879,26 @@ class PaymentAccount:  # pylint: disable=too-many-instance-attributes, too-many-
             payload = pa_service.create_account_event_payload(QueueMessageTypes.EFT_AVAILABLE_NOTIFICATION.value)
             pa_service._publish_queue_message(payload, QueueMessageTypes.EFT_AVAILABLE_NOTIFICATION.value)
         return pa_service
+
+    @classmethod
+    def send_account_notification(cls, auth_account_id: str, notification_type: str, data: dict | None = None) -> None:
+        """Queue an account-mailer email for one account, for system-run notification campaigns.
+
+        Only types in ACCOUNT_NOTIFICATIONS can be sent, each with the payment method the account must
+        already be on (so e.g. a "has changed to credit card" email can't go out before the switch) and
+        the extra payload keys it accepts.
+        """
+        if not isinstance(notification_type, str) or not (rule := ACCOUNT_NOTIFICATIONS.get(notification_type)):
+            raise BusinessException(Error.INVALID_REQUEST)
+        if data is not None and not isinstance(data, dict):
+            raise BusinessException(Error.INVALID_REQUEST)
+        pay_account: PaymentAccountModel = PaymentAccountModel.find_by_auth_account_id(auth_account_id)
+        if not pay_account:
+            raise BusinessException(Error.INVALID_ACCOUNT_ID)
+        if rule.required_payment_method and pay_account.payment_method != rule.required_payment_method:
+            raise BusinessException(Error.INVALID_PAYMENT_METHOD)
+        pa_service = cls.find_by_id(pay_account.id)
+        message_type = rule.message_type.value
+        payload = pa_service.create_account_event_payload(message_type)
+        payload.update({key: value for key, value in (data or {}).items() if key in rule.allowed_data_keys})
+        pa_service._publish_queue_message(payload, message_type)
