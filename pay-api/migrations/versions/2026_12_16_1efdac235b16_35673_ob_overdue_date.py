@@ -1,7 +1,7 @@
 """35673 - OB overdue_date backfill
 
 Revision ID: 1efdac235b16
-Revises: f4c2a9d1b7e3
+Revises: a7d3e9c2b5f1
 Create Date: 2026-12-16 10:00:00.000000
 
 """
@@ -9,7 +9,7 @@ from alembic import op
 
 
 revision = '1efdac235b16'
-down_revision = 'f4c2a9d1b7e3'
+down_revision = 'a7d3e9c2b5f1'
 branch_labels = None
 depends_on = None
 
