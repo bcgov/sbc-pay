@@ -2361,7 +2361,7 @@ invoke = ["invoke (>=2.0)"]
 
 [[package]]
 name = "pay-api"
-version = "2.3.0"
+version = "2.4.0"
 description = ""
 optional = false
 python-versions = "^3.12"
@@ -2447,7 +2447,7 @@ werkzeug = "^3.1.9"
 type = "git"
 url = "https://github.com/sumesh85/sbc-pay.git"
 reference = "35673-unpaid-invoice-cleanup"
-resolved_reference = "e93ed26b6251b1e0258c24c8dfc46de63692ed28"
+resolved_reference = "2974f38a808ce7faefb4bd2e9f4d8d4e557d27aa"
 subdirectory = "pay-api"
 
 [[package]]
