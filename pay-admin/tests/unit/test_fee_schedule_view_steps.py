@@ -13,11 +13,13 @@
 # limitations under the License.
 """BDD step definitions for fee_schedule_view.feature."""
 
+from unittest.mock import MagicMock
+
 import pytest
 from pytest_bdd import given, parsers, scenarios, then, when
 
 from admin.views.fee_schedule import FeeScheduleConfig
-from pay_api.models import FeeSchedule, db
+from pay_api.models import DistributionCode, FeeSchedule, db
 from tests.utilities.admin_view_audit_helpers import (
     assert_audit_fields_absent,
     assert_audit_fields_readonly,
@@ -91,6 +93,37 @@ def save_new_fs(context):
 def save_existing_fs(context):
     """Save an existing record."""
     save_existing_record(context)
+
+
+@when("the distribution codes are shown on the details page")
+def show_distribution_codes_fs(context):
+    """Get the details page value; .all() stands in for the dynamic relationship query."""
+    model = MagicMock()
+    model.distribution_codes.all.return_value = [
+        DistributionCode(
+            name="Code A",
+            client="112",
+            responsibility_centre="32041",
+            service_line="35301",
+            stob="1278",
+            project_code="3200000",
+        ),
+        DistributionCode(
+            name="Code B",
+            client="113",
+            responsibility_centre="32042",
+            service_line="35302",
+            stob="1279",
+            project_code="3200001",
+        ),
+    ]
+    context["distribution_codes"] = context["view"].get_detail_value(None, model, "distribution_codes")
+
+
+@then(parsers.parse('the distribution codes should be "{expected}"'))
+def distribution_codes_are_fs(context, expected):
+    """Assert the distribution codes are shown as text."""
+    assert context["distribution_codes"] == expected
 
 
 @then("all list columns should be within the configured column_list")
