@@ -183,6 +183,8 @@ class _Config:  # pylint: disable=too-few-public-methods
     # the day on which mail to get.put 1 to get mail next day of creation.put 2 to get mails day after tomorrow.
     NOTIFY_AFTER_DAYS = int(os.getenv("NOTIFY_AFTER_DAYS", 8))  # to get full 7 days tp pass, u need to put 8.
 
+    UNPAID_INVOICE_CLEANUP_DAYS = int(os.getenv("UNPAID_INVOICE_CLEANUP_DAYS", "14"))
+
     # CGI FTP Configuration
     CGI_SFTP_HOST = os.getenv("CAS_SFTP_HOST", "localhost")
     CGI_SFTP_USERNAME = os.getenv("CGI_SFTP_USER_NAME")

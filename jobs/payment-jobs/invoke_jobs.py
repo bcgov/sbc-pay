@@ -97,6 +97,7 @@ def run(job_name, argument=None):
     from tasks.stale_payment_task import StalePaymentTask
     from tasks.statement_notification_task import StatementNotificationTask
     from tasks.statement_task import StatementTask
+    from tasks.unpaid_invoice_cleanup_task import UnpaidInvoiceCleanupTask
     from tasks.unpaid_invoice_notify_task import UnpaidInvoiceNotifyTask
 
     jobs_with_data_warehouse_connections = ["BCOL_REFUND_CONFIRMATION"]
@@ -167,6 +168,8 @@ def run(job_name, argument=None):
                 PayJobPermissionCheckTask.check()
             case "CLEANUP_PAYMENT_LINKS":
                 PaymentLinkCleanupTask.cleanup_expired_links()
+            case "CLEANUP_UNPAID_INVOICES":
+                UnpaidInvoiceCleanupTask.cleanup_unpaid_invoices()
             case "EXPRESS_CHECKOUT_PAD_NOTIFY":
                 ExpressCheckoutPadNotifyTask.notify_due_invoices()
             case "NOTIFY_EXPRESS_CHECKOUT_UNPAID":

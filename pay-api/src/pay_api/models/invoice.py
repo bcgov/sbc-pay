@@ -15,12 +15,13 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal  # noqa: TC003
 
 import pytz
 from attrs import define
 from dateutil.relativedelta import relativedelta
+from flask import current_app
 from marshmallow import fields, post_dump
 from sqlalchemy import ForeignKey
 from sqlalchemy.dialects.postgresql import JSONB
@@ -28,6 +29,7 @@ from sqlalchemy.orm import relationship
 
 from pay_api.models.applied_credits import AppliedCreditsSearchModel
 from pay_api.models.payment_line_item import PaymentLineItemSearchModel
+from pay_api.utils.constants import UNPAID_INVOICE_CLEANUP_DAYS_DEFAULT
 from pay_api.utils.enums import InvoiceReferenceStatus, InvoiceStatus, LineItemStatus, PaymentMethod, PaymentStatus
 
 from .audit import Audit, AuditSchema
@@ -40,9 +42,22 @@ from .receipt import ReceiptSchema
 from .refunds_partial import RefundPartialSearch
 
 
+def ob_overdue_date(start: datetime) -> datetime:
+    """Return 23:59:59 Pacific on an OB invoice's due date (start + N days), as naive UTC."""
+    start = start if start.tzinfo else start.replace(tzinfo=UTC)
+    local_tz = pytz.timezone(current_app.config["LEGISLATIVE_TIMEZONE"])
+    days = current_app.config.get("UNPAID_INVOICE_CLEANUP_DAYS", UNPAID_INVOICE_CLEANUP_DAYS_DEFAULT)
+    due_date = start.astimezone(local_tz).date() + timedelta(days=days)
+    overdue = local_tz.localize(datetime.combine(due_date, time(23, 59, 59)))
+    return overdue.astimezone(UTC).replace(tzinfo=None)
+
+
 def determine_overdue_date(context):
     """Determine the overdue date with the correct time offset."""
-    created_on = context.get_current_parameters()["created_on"]
+    params = context.get_current_parameters()
+    created_on = params["created_on"]
+    if params.get("payment_method_code") == PaymentMethod.ONLINE_BANKING.value:
+        return ob_overdue_date(created_on)
     target_date = created_on.date() + relativedelta(months=2, day=15)
     target_datetime = datetime.combine(target_date, datetime.min.time())
     # Correct for daylight savings.
