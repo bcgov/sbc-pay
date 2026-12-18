@@ -57,6 +57,12 @@ class FeeScheduleConfig(SecuredView):
 
     column_default_sort = "corp_type_code"
 
+    # distribution_codes is a lazy="dynamic" relationship, so it has to be loaded for read only view,
+    # otherwise it shows the query instead
+    column_formatters_detail = {
+        "distribution_codes": lambda _view, _context, model, _name: model.distribution_codes.all(),
+    }
+
     form_args = {}
 
     form_columns = [
