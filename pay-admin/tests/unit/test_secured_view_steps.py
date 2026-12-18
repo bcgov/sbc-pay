@@ -15,6 +15,7 @@
 
 import flask
 import pytest
+from flask_admin.model.template import EditRowAction, ViewRowAction
 from pytest_bdd import given, parsers, scenarios, then, when
 from werkzeug.wrappers import Response
 
@@ -77,6 +78,14 @@ def check_create_edit_permissions(app, context):
         context["can_edit"] = context["view"].can_edit
 
 
+@when("we check the list row actions")
+def check_list_row_actions(app, context):
+    """Collect the row action types inside a request context with the user's roles."""
+    with app.test_request_context():
+        flask.session["oidc_auth_profile"] = {"roles": context["user_roles"]}
+        context["row_actions"] = [type(action) for action in context["view"].get_list_row_actions()]
+
+
 @when("the inaccessible view is requested")
 def inaccessible_requested(context):
     """Set a request which is not accessible."""
@@ -111,6 +120,25 @@ def edit_allowed(context):
 def edit_not_allowed(context):
     """Assert can_edit is False."""
     assert context["can_edit"] is False
+
+
+@then("only the details icon should be shown")
+def only_details_icon(context):
+    """Assert the details icon is the only row action."""
+    assert context["row_actions"] == [ViewRowAction]
+
+
+@then("only the edit icon should be shown")
+def only_edit_icon(context):
+    """Assert the edit icon is the only row action."""
+    assert context["row_actions"] == [EditRowAction]
+
+
+@then("the details fields should match the form fields")
+def details_fields_match_form(context):
+    """Assert the columns built at startup for the details page are the form columns."""
+    details_fields = [name for name, _label in context["view"]._details_columns]  # noqa: SLF001
+    assert details_fields == DistributionCodeConfig.form_columns
 
 
 @then("the response should be a redirect to login")
