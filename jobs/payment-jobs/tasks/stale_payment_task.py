@@ -99,8 +99,11 @@ class StalePaymentTask:  # pylint: disable=too-few-public-methods
                 PaymentService.delete_invoice(invoice.id)
                 current_app.logger.info(f"Delete Payment Job Updated records.Payment Id: {invoice.id}")
             except BusinessException as err:  # just catch and continue .Don't stop
-                current_app.logger.warn("Error on delete_payment")
-                current_app.logger.warn(err)
+                db.session.rollback()
+                current_app.logger.warning("Delete Payment Job skipped invoice %s: %s", invoice.id, err.code)
+            except Exception as err:  # NOQA # pylint: disable=broad-except
+                db.session.rollback()
+                current_app.logger.error("Delete Payment Job failed for invoice %s: %s", invoice.id, err, exc_info=True)
 
     @classmethod
     def _verify_created_credit_card_invoices(cls, daily_run):

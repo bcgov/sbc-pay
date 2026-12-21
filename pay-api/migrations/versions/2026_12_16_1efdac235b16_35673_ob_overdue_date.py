@@ -1,0 +1,37 @@
+"""35673 - OB overdue_date backfill
+
+Revision ID: 1efdac235b16
+Revises: a7d3e9c2b5f1
+Create Date: 2026-12-16 10:00:00.000000
+
+"""
+from alembic import op
+
+
+revision = '1efdac235b16'
+down_revision = 'a7d3e9c2b5f1'
+branch_labels = None
+depends_on = None
+
+
+def upgrade():
+    op.execute("set statement_timeout=20000;")
+    op.execute("""
+               UPDATE invoices i
+               SET overdue_date = (
+                       ((date((GREATEST(
+                           i.created_on,
+                           COALESCE((SELECT MAX(l.linked_at AT TIME ZONE 'UTC')
+                                     FROM invoice_payment_links l
+                                     WHERE l.invoice_id = i.id), i.created_on)
+                       ) AT TIME ZONE 'UTC') AT TIME ZONE 'America/Vancouver') + 14) + TIME '23:59:59')
+                       AT TIME ZONE 'America/Vancouver'
+                   ) AT TIME ZONE 'UTC'
+               WHERE i.payment_method_code = 'ONLINE_BANKING'
+                 AND i.invoice_status_code IN ('CREATED', 'SETTLEMENT_SCHED')
+               """)
+
+
+def downgrade():
+    # The EFT default is never read for OB invoices, so there is nothing to restore.
+    pass

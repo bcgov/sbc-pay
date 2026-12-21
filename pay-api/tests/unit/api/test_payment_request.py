@@ -376,6 +376,18 @@ def test_payment_delete_when_paybc_is_down(session, client, jwt, app):
         headers=headers,
     )
     pay_id = rv.json.get("id")
+    # A transaction makes the delete ask PAYBC.
+    rv = client.post(
+        f"/api/v1/payment-requests/{pay_id}/transactions",
+        data=json.dumps(
+            {
+                "clientSystemUrl": "http://localhost:8080/coops-web/transactions/transaction_id=abcd",
+                "payReturnUrl": "http://localhost:8080/pay-web",
+            }
+        ),
+        headers=headers,
+    )
+    assert rv.status_code == 201
 
     with patch(
         "pay_api.services.oauth_service.requests.post",

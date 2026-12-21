@@ -194,6 +194,8 @@ class _Config:  # pylint: disable=too-few-public-methods
     PAY_WEB_URL = os.getenv("PAY_WEB_URL", "")
     EXPRESS_CHECKOUT_URL = os.getenv("EXPRESS_CHECKOUT_URL", "http://localhost:3001/")
     PAYMENT_LINK_TOKEN_TTL_DAYS = int(os.getenv("PAYMENT_LINK_TOKEN_TTL_DAYS", "30"))
+    # Sets overdue_date on OB invoices; UnpaidInvoiceCleanupTask deletes them once it passes.
+    UNPAID_INVOICE_CLEANUP_DAYS = int(os.getenv("UNPAID_INVOICE_CLEANUP_DAYS", "14"))
 
     NOTIFY_API_URL = os.getenv("NOTIFY_API_URL", "")
     NOTIFY_API_VERSION = os.getenv("NOTIFY_API_VERSION", "")

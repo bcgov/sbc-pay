@@ -32,6 +32,7 @@ from pay_api.models import Invoice as InvoiceModel
 from pay_api.models import InvoicePaymentLink as InvoicePaymentLinkModel
 from pay_api.models import db
 from pay_api.services.payment_service import PaymentService
+from pay_api.utils.constants import PAYMENT_EVENT_EXPIRED
 from pay_api.utils.enums import InvoiceStatus
 
 
@@ -60,7 +61,7 @@ class PaymentLinkCleanupTask:  # pylint: disable=too-few-public-methods
             if invoice.invoice_status_code != InvoiceStatus.CREATED.value:
                 continue
             try:
-                PaymentService.delete_invoice(invoice.id)
+                PaymentService.delete_invoice(invoice.id, PAYMENT_EVENT_EXPIRED)
                 db.session.commit()
                 deleted += 1
             except Exception as exc:  # pylint: disable=broad-except

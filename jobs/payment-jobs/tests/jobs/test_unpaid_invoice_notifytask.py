@@ -256,3 +256,55 @@ def test_unpaid_multiple_invoice_total(session):
             UnpaidInvoiceNotifyTask.notify_unpaid_invoices()
             assert mock_mailer.call_count == 1
             assert mock_mailer.call_args.args[2].get("transactionAmount") == total_amount
+
+
+def test_unpaid_invoice_due_date_is_earliest(session):
+    """Assert the email carries the earliest due date, ignoring PARTIAL invoices the cleanup never deletes."""
+    account = factory_create_online_banking_account(
+        auth_account_id="1", status=CfsAccountStatus.ACTIVE.value, cfs_account="1111"
+    )
+    cfs_account = CfsAccountModel.find_effective_by_payment_method(account.id, PaymentMethod.ONLINE_BANKING.value)
+
+    def _invoice(created_on, status_code=InvoiceStatus.CREATED.value):
+        factory_invoice(
+            payment_account=account,
+            created_on=created_on,
+            total=10,
+            status_code=status_code,
+            payment_method_code=PaymentMethod.ONLINE_BANKING.value,
+            cfs_account_id=cfs_account.id,
+        )
+
+    _invoice(datetime(2026, 12, 1, 18, 0, tzinfo=UTC))
+    _invoice(datetime(2026, 11, 30, 18, 0, tzinfo=UTC), InvoiceStatus.SETTLEMENT_SCHEDULED.value)
+    _invoice(datetime(2026, 11, 25, 18, 0, tzinfo=UTC), InvoiceStatus.PARTIAL.value)
+
+    notify_day = datetime(2026, 12, 1, 19, 0, tzinfo=UTC) + timedelta(days=current_app.config["NOTIFY_AFTER_DAYS"])
+    with freeze_time(notify_day):
+        with patch.object(mailer, "publish_mailer_events") as mock_mailer:
+            UnpaidInvoiceNotifyTask.notify_unpaid_invoices()
+    params = mock_mailer.call_args.args[2]
+    assert params["paymentDueDate"] == "December 14, 2026"
+
+
+def test_unpaid_invoice_no_due_date_for_partial_only(session):
+    """Assert no due date when every unpaid invoice on the account is PARTIAL."""
+    account = factory_create_online_banking_account(
+        auth_account_id="1", status=CfsAccountStatus.ACTIVE.value, cfs_account="1111"
+    )
+    cfs_account = CfsAccountModel.find_effective_by_payment_method(account.id, PaymentMethod.ONLINE_BANKING.value)
+    factory_invoice(
+        payment_account=account,
+        created_on=datetime(2026, 12, 1, 18, 0, tzinfo=UTC),
+        total=10,
+        status_code=InvoiceStatus.PARTIAL.value,
+        payment_method_code=PaymentMethod.ONLINE_BANKING.value,
+        cfs_account_id=cfs_account.id,
+    )
+
+    notify_day = datetime(2026, 12, 1, 19, 0, tzinfo=UTC) + timedelta(days=current_app.config["NOTIFY_AFTER_DAYS"])
+    with freeze_time(notify_day):
+        with patch.object(mailer, "publish_mailer_events") as mock_mailer:
+            UnpaidInvoiceNotifyTask.notify_unpaid_invoices()
+    params = mock_mailer.call_args.args[2]
+    assert "paymentDueDate" not in params

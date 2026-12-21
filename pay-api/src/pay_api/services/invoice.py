@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal  # noqa: TC003
 
 import pytz
@@ -32,7 +32,11 @@ from pay_api.models import PaymentAccount as PaymentAccountModel
 from pay_api.services.auth import check_auth
 from pay_api.services.code import Code as CodeService
 from pay_api.services.oauth_service import OAuthService
-from pay_api.utils.constants import ALL_ALLOWED_ROLES, DT_SHORT_FORMAT
+from pay_api.utils.constants import (
+    ALL_ALLOWED_ROLES,
+    DT_SHORT_FORMAT,
+    PAYMENT_DUE_DATE_FORMAT,
+)
 from pay_api.utils.enums import (
     AuthHeaderType,
     Code,
@@ -53,6 +57,9 @@ from pay_api.utils.util import (
     get_str_by_path,
     get_week_start_and_end_date,
 )
+
+# Statuses UnpaidInvoiceCleanupTask deletes for OB; PARTIAL is never deleted.
+OB_DUE_DATE_STATUSES = (InvoiceStatus.CREATED.value, InvoiceStatus.SETTLEMENT_SCHEDULED.value)
 
 
 class Invoice:  # pylint: disable=too-many-instance-attributes,too-many-public-methods
@@ -83,6 +90,7 @@ class Invoice:  # pylint: disable=too-many-instance-attributes,too-many-public-m
         self._payment_method_code: str = None
         self._details: dict = None
         self._gst = None
+        self._overdue_date: datetime | None = None
 
     @property
     def _dao(self):
@@ -115,6 +123,7 @@ class Invoice:  # pylint: disable=too-many-instance-attributes,too-many-public-m
         self.cfs_account_id: int = self._dao.cfs_account_id
         self.details: dict = self._dao.details
         self.gst: Decimal = self._dao.gst
+        self.overdue_date: datetime | None = self._dao.overdue_date
 
     @property
     def id(self):
@@ -348,6 +357,17 @@ class Invoice:  # pylint: disable=too-many-instance-attributes,too-many-public-m
         self._dao.details = value
 
     @property
+    def overdue_date(self):
+        """Return the overdue_date."""
+        return self._overdue_date
+
+    @overdue_date.setter
+    def overdue_date(self, value: datetime | None):
+        """Set the overdue_date."""
+        self._overdue_date = value
+        self._dao.overdue_date = value
+
+    @property
     def created_on(self):
         """Return the created date."""
         return self._dao.created_on
@@ -399,6 +419,19 @@ class Invoice:  # pylint: disable=too-many-instance-attributes,too-many-public-m
         d = invoice_schema.dump(self._dao)
         self._add_dynamic_fields(d, include_dynamic_fields)
         return d
+
+    @staticmethod
+    def payment_due_date(invoice_dao: InvoiceModel) -> date | None:
+        """Return the Pacific date of an unpaid OB invoice's overdue_date, when UnpaidInvoiceCleanupTask deletes it."""
+        if invoice_dao.payment_method_code != PaymentMethod.ONLINE_BANKING.value:
+            return None
+        if invoice_dao.invoice_status_code not in OB_DUE_DATE_STATUSES:
+            return None
+        if not invoice_dao.overdue_date:
+            return None
+
+        overdue = invoice_dao.overdue_date.replace(tzinfo=UTC)
+        return overdue.astimezone(pytz.timezone(current_app.config["LEGISLATIVE_TIMEZONE"])).date()
 
     @staticmethod
     def populate(value):
@@ -570,6 +603,7 @@ class Invoice:  # pylint: disable=too-many-instance-attributes,too-many-public-m
             "serviceFees": invoice_dao.service_fees,
             "fees": invoice_dao.total - invoice_dao.service_fees,
             "filingTypes": filing_types,
+            **Invoice.payment_deadline_vars(Invoice.payment_due_date(invoice_dao)),
             "accountContact": {
                 "name": org_response.get("name"),
                 "city": org_contact.get("city", None),
@@ -598,6 +632,11 @@ class Invoice:  # pylint: disable=too-many-instance-attributes,too-many-public-m
         current_app.logger.debug("<OAuthService responded to receipt.py")
 
         return pdf_response, invoice_pdf_dict.get("reportName")
+
+    @staticmethod
+    def payment_deadline_vars(due_date: date | None) -> dict[str, str]:
+        """Return the formatted due date for PDF and email templates."""
+        return {"paymentDueDate": due_date.strftime(PAYMENT_DUE_DATE_FORMAT)} if due_date else {}
 
     @staticmethod
     @user_context

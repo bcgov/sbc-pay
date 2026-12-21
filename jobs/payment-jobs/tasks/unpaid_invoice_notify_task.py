@@ -23,6 +23,8 @@ from pay_api.models import CfsAccount as CfsAccountModel
 from pay_api.models import Invoice as InvoiceModel
 from pay_api.models import PaymentAccount as PaymentAccountModel
 from pay_api.models import db
+from pay_api.services.invoice import OB_DUE_DATE_STATUSES
+from pay_api.services.invoice import Invoice as InvoiceService
 from pay_api.utils.enums import InvoiceStatus, PaymentMethod
 from utils import mailer
 
@@ -95,6 +97,7 @@ class UnpaidInvoiceNotifyTask:  # pylint:disable=too-few-public-methods
                     "transactionAmount": float(total[0][0]),
                     "cfsAccountId": cfs_account.cfs_account,
                     "authAccountId": pay_account.auth_account_id,
+                    **InvoiceService.payment_deadline_vars(cls._earliest_due_date(payment_account_id)),
                 }
                 mailer.publish_mailer_events(
                     QueueMessageTypes.PAYMENT_PENDING.value,
@@ -107,3 +110,13 @@ class UnpaidInvoiceNotifyTask:  # pylint:disable=too-few-public-methods
                     f"auth account : {pay_account.auth_account_id}, ERROR : {str(e)}",
                     exc_info=True,
                 )
+
+    @staticmethod
+    def _earliest_due_date(payment_account_id: int):
+        invoices = InvoiceModel.query.filter(
+            InvoiceModel.payment_account_id == payment_account_id,
+            InvoiceModel.payment_method_code == PaymentMethod.ONLINE_BANKING.value,
+            InvoiceModel.invoice_status_code.in_(OB_DUE_DATE_STATUSES),
+        ).all()
+        due_dates = [due for invoice in invoices if (due := InvoiceService.payment_due_date(invoice))]
+        return min(due_dates, default=None)

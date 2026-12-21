@@ -118,17 +118,31 @@ def test_verify_created_credit_card_invoices(
     [
         ("connector_down", InvoiceStatus.DELETE_ACCEPTED.value),
         ("not_paid", InvoiceStatus.DELETED.value),
+        ("no_transaction", InvoiceStatus.DELETED.value),
     ],
 )
 def test_delete_marked_payments_direct_pay(session, connector_scenario, expected_invoice_status):
-    """Assert _delete_marked_payments skips DIRECT_PAY invoice when pay-connector is down and deletes when NOT PAID."""
+    """Assert DIRECT_PAY deletes wait while pay-connector is down, and skip PAYBC when there was never a transaction."""
     account = factory_create_pad_account(auth_account_id="1234", payment_method=PaymentMethod.DIRECT_PAY.value)
     invoice = factory_invoice(
         payment_account=account,
         status_code=InvoiceStatus.DELETE_ACCEPTED.value,
         payment_method_code=PaymentMethod.DIRECT_PAY.value,
     )
-    factory_invoice_reference(invoice_id=invoice.id, invoice_number=f"TEST-{invoice.id}")
+    invoice_number = f"TEST-{invoice.id}"
+    factory_invoice_reference(invoice_id=invoice.id, invoice_number=invoice_number)
+
+    if connector_scenario != "no_transaction":
+        # PAYBC is only checked once a transaction (payment URL) was issued. FAILED (e.g. card declined) so
+        # _update_active_transactions, which refreshes CREATED ones, doesn't call PAYBC first.
+        payment = factory_payment(
+            payment_system_code="PAYBC",
+            payment_method_code=PaymentMethod.DIRECT_PAY.value,
+            payment_status_code=PaymentStatus.CREATED.value,
+            invoice_number=invoice_number,
+            payment_account_id=account.id,
+        )
+        PaymentTransactionModel(payment_id=payment.id, status_code=TransactionStatus.FAILED.value).save()
 
     if connector_scenario == "connector_down":
         mock_side_effect = HTTPError("502 Server Error")
@@ -143,8 +157,37 @@ def test_delete_marked_payments_direct_pay(session, connector_scenario, expected
         "pay_api.services.payment_service.DirectSaleService.query_order_status",
         side_effect=mock_side_effect,
         return_value=mock_return,
-    ):
+    ) as mock_query:
         StalePaymentTask._delete_marked_payments()
 
     updated_invoice = InvoiceModel.find_by_id(invoice.id)
     assert updated_invoice.invoice_status_code == expected_invoice_status
+    assert mock_query.called == (connector_scenario != "no_transaction")
+
+
+def test_delete_marked_payments_continues_after_unexpected_error(session):
+    """Assert an unexpected error on one invoice doesn't stop the rest from being deleted."""
+    account = factory_create_pad_account(auth_account_id="1234", payment_method=PaymentMethod.DIRECT_PAY.value)
+    failing = factory_invoice(
+        payment_account=account,
+        status_code=InvoiceStatus.DELETE_ACCEPTED.value,
+        payment_method_code=PaymentMethod.DIRECT_PAY.value,
+    )
+    ok = factory_invoice(
+        payment_account=account,
+        status_code=InvoiceStatus.DELETE_ACCEPTED.value,
+        payment_method_code=PaymentMethod.DIRECT_PAY.value,
+    )
+
+    def _delete(invoice_id):
+        if invoice_id == failing.id:
+            raise HTTPError("CAS down")
+        invoice = InvoiceModel.find_by_id(invoice_id)
+        invoice.invoice_status_code = InvoiceStatus.DELETED.value
+        invoice.save()
+
+    with patch("tasks.stale_payment_task.PaymentService.delete_invoice", side_effect=_delete):
+        StalePaymentTask._delete_marked_payments()
+
+    assert InvoiceModel.find_by_id(failing.id).invoice_status_code == InvoiceStatus.DELETE_ACCEPTED.value
+    assert InvoiceModel.find_by_id(ok.id).invoice_status_code == InvoiceStatus.DELETED.value
