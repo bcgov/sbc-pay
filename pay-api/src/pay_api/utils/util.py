@@ -333,22 +333,20 @@ def cents_to_decimal(amount: int):
 def get_topic_for_corp_type(corp_type: str):
     """Return a topic to direct the queue message to.
 
-    Partner (express-checkout-enabled) corp types resolve exactly like internal
-    ones — via `current_app.config`. The convention is on the config key NAME:
-    `<CORP_TYPE_UPPER>_PAY_TOPIC` → topic name (matches the existing
-    `BUSINESS_PAY_TOPIC` / `NAMEX_PAY_TOPIC` style). Partner keys are populated
-    dynamically from env vars at boot,
-    so onboarding a partner requires no code change here — just the 1Password
-    field, one line in vaults.gcp.env, and a redeploy.
+    A partner opts in to payment events by having `<CORP_TYPE_UPPER>_PAY_TOPIC` set
+    (loaded from env at boot), for both standard and express-checkout flows. Webhook
+    delivery is a push subscription on that topic, so nothing here knows about it.
     """
     # Will fix this promptly and move this away so it doesn't cause circular dependencies.
     from ..services.code import Code as CodeService  # pylint: disable=import-outside-toplevel  # noqa: TID252
 
-    express_enabled = CodeService.is_express_checkout_enabled(corp_type)
     config_key = f"{corp_type.upper()}_PAY_TOPIC"
-    partner_topic = current_app.config.get(config_key) if express_enabled else None
-    if express_enabled:
+    if partner_topic := current_app.config.get(config_key):
         return partner_topic
+    if CodeService.is_express_checkout_enabled(corp_type):
+        # Express checkout must always have a partner topic; never fall back to an internal product topic.
+        current_app.logger.error("Express checkout corp type %s has no %s configured.", corp_type, config_key)
+        return None
 
     if corp_type == CorpType.NRO.value:
         return current_app.config.get("NAMEX_PAY_TOPIC")

@@ -1016,3 +1016,21 @@ def test_delete_direct_pay_invoice_not_paid_at_paybc(session):
         PaymentService.delete_invoice(invoice.id)
 
     assert Invoice.find_by_id(invoice.id).invoice_status_code == InvoiceStatus.DELETED.value
+
+
+def test_release_payment_carries_event_attributes(session):
+    """Assert release events carry the same attributes as other payment events (webhook headers)."""
+    payment_account = factory_payment_account()
+    payment_account.save()
+    invoice = factory_invoice(payment_account, payment_method_code="DRAWDOWN")
+    invoice.save()
+
+    with patch("pay_api.services.base_payment_system.gcp_queue_publisher.publish_to_queue") as mock_publish:
+        InternalPayService.release_payment_or_reversal(invoice)
+
+    message = mock_publish.call_args[0][0]
+    assert message.attributes == {
+        "statusCode": TransactionStatus.COMPLETED.value,
+        "corpTypeCode": invoice.corp_type_code,
+        "paymentMethod": "DRAWDOWN",
+    }

@@ -19,7 +19,7 @@ Test-Suite to ensure that the FeeSchedule Service is working as expected.
 
 import uuid
 from datetime import UTC, datetime
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from sbc_common_components.utils.enums import QueueMessageTypes
@@ -940,3 +940,22 @@ def test_update_receipt_details_creates_invoice_reference_when_missing(session):
 
     new_ref = InvoiceReferenceModel.find_by_invoice_id_and_status(invoice.id, InvoiceReferenceStatus.COMPLETED.value)
     assert new_ref is not None
+
+
+@pytest.mark.parametrize("published", [True, False])
+def test_publish_status_stamps_partner_only_when_published(session, app, published):
+    """Assert partner_notified_at is stamped only when the event actually went to a topic."""
+    invoice = MagicMock(
+        id=1, invoice_status_code=InvoiceStatus.PAID.value, corp_type_code="CP", payment_method_code="DIRECT_PAY"
+    )
+    transaction = MagicMock(id=1, status_code=TransactionStatus.COMPLETED.value)
+
+    with (
+        patch("pay_api.services.payment_transaction.get_topic_for_corp_type", return_value=None),
+        patch.object(PaymentTransactionService, "create_event_payload", return_value={}),
+        patch("pay_api.services.payment_transaction.gcp_queue_publisher.publish_to_queue", return_value=published),
+        patch("pay_api.services.payment_transaction.PaymentLinkService.stamp_partner_notified") as mock_stamp,
+    ):
+        PaymentTransactionService.publish_status(transaction, invoice)
+
+    assert mock_stamp.called is published
