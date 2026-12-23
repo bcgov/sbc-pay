@@ -34,6 +34,12 @@ class Error(Enum):
         "Express checkout is not enabled for this corp type.",
     )
 
+    EXPRESS_CHECKOUT_TENANT_MISMATCH = (
+        "EXPRESS_CHECKOUT_TENANT_MISMATCH",
+        HTTPStatus.FORBIDDEN,
+        "The service account's tenant does not own this corp type.",
+    )
+
     INVALID_TRANSACTION = "INVALID_TRANSACTION", HTTPStatus.BAD_REQUEST
 
     INVALID_REFUND = "INVALID_REFUND", HTTPStatus.BAD_REQUEST

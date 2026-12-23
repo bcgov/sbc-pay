@@ -217,6 +217,8 @@ class PaymentService:  # pylint: disable=too-few-public-methods
         corp_type = get_str_by_path(payment_request, "businessInfo/corpType")
         if not corp_type or not CodeService.is_express_checkout_enabled(corp_type):
             raise BusinessException(Error.EXPRESS_CHECKOUT_NOT_ENABLED)
+        if not user.tenant_key or user.tenant_key != CodeService.get_tenant_key(corp_type):
+            raise BusinessException(Error.EXPRESS_CHECKOUT_TENANT_MISMATCH)
 
         authorization = {
             "account": {
@@ -546,10 +548,10 @@ class PaymentService:  # pylint: disable=too-few-public-methods
         current_app.logger.debug(">delete_invoice")
 
     @classmethod
-    def accept_delete(cls, invoice_id: int):  # pylint: disable=too-many-locals,too-many-statements
+    def accept_delete(cls, invoice_id: int, allow_tenant_access: bool = False):  # pylint: disable=too-many-locals,too-many-statements
         """Mark payment related records to be deleted."""
         current_app.logger.debug("<accept_delete")
-        invoice = Invoice.find_by_id(invoice_id, one_of_roles=[EDIT_ROLE])
+        invoice = Invoice.find_by_id(invoice_id, one_of_roles=[EDIT_ROLE], allow_tenant_access=allow_tenant_access)
 
         _check_if_invoice_can_be_deleted(invoice)
         invoice.invoice_status_code = InvoiceStatus.DELETE_ACCEPTED.value

@@ -129,6 +129,12 @@ class Code:
         return bool(record and record.get("is_express_checkout_enabled"))
 
     @classmethod
+    def get_tenant_key(cls, corp_type: str) -> str | None:
+        """Return the partner tenant that owns the corp type, if any."""
+        record = cls.find_code_value_by_type_and_code(CodeValue.CORP_TYPE.value, corp_type)
+        return record.get("tenant_key") if record else None
+
+    @classmethod
     def get_payment_link_ttl_days(cls, corp_type: str) -> int:
         """Return the corp type's payment link TTL, falling back to the global config default."""
         record = cls.find_code_value_by_type_and_code(CodeValue.CORP_TYPE.value, corp_type)

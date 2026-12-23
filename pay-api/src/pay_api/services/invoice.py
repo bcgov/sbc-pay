@@ -446,6 +446,7 @@ class Invoice:  # pylint: disable=too-many-instance-attributes,too-many-public-m
         skip_auth_check: bool = False,
         one_of_roles=ALL_ALLOWED_ROLES,
         allow_linking_key: bool = False,
+        allow_tenant_access: bool = False,
     ):
         """Find invoice by id."""
         invoice_dao = InvoiceModel.find_by_id(identifier)
@@ -454,7 +455,12 @@ class Invoice:  # pylint: disable=too-many-instance-attributes,too-many-public-m
             raise BusinessException(Error.INVALID_INVOICE_ID)
 
         if not skip_auth_check:
-            Invoice._check_for_auth(invoice_dao, one_of_roles, allow_linking_key=allow_linking_key)
+            Invoice._check_for_auth(
+                invoice_dao,
+                one_of_roles,
+                allow_linking_key=allow_linking_key,
+                allow_tenant_access=allow_tenant_access,
+            )
 
         invoice = Invoice()
         invoice._dao = invoice_dao  # pylint: disable=protected-access
@@ -640,8 +646,19 @@ class Invoice:  # pylint: disable=too-many-instance-attributes,too-many-public-m
 
     @staticmethod
     @user_context
-    def _check_for_auth(dao, one_of_roles=ALL_ALLOWED_ROLES, allow_linking_key: bool = False, **kwargs):
+    def _check_for_auth(
+        dao,
+        one_of_roles=ALL_ALLOWED_ROLES,
+        allow_linking_key: bool = False,
+        allow_tenant_access: bool = False,
+        **kwargs,
+    ):
         user: UserContext = kwargs["user"]
+        # Partner service accounts are authorized by owning the invoice's corp type, not by account membership.
+        if allow_tenant_access and user.tenant_key:
+            if user.tenant_key != CodeService.get_tenant_key(dao.corp_type_code):
+                abort(403)
+            return
         # Check auth by business identifier if account linking key is also present.
         if allow_linking_key and user.linking_key and dao.business_identifier:
             check_auth(dao.business_identifier, one_of_roles=one_of_roles, allow_linking_key=True)

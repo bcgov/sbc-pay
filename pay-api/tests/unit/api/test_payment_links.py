@@ -30,6 +30,7 @@ from pay_api.models import InvoicePaymentLink as InvoicePaymentLinkModel
 from pay_api.models import PaymentAccount as PaymentAccountModel
 from pay_api.services.invoice import Invoice as InvoiceService
 from pay_api.services.payment_link import PaymentLinkService
+from pay_api.services.payment_service import PaymentService
 from pay_api.services.receipt import Receipt as ReceiptService
 from pay_api.utils.cache import cache
 from pay_api.utils.enums import Code, InvoiceReferenceStatus, InvoiceStatus, PaymentMethod, Role
@@ -43,20 +44,23 @@ from tests.utilities.base_test import (
     token_header,
 )
 
+TENANT_KEY = "TEST_TENANT"
 
-def _enable_express_checkout(corp_type_code: str = "CP"):
+
+def _enable_express_checkout(corp_type_code: str = "CP", tenant_key: str = TENANT_KEY):
     corp_type = CorpTypeModel.find_by_code(corp_type_code)
     corp_type.is_express_checkout_enabled = True
+    corp_type.tenant_key = tenant_key
     corp_type.save()
     # Bust the CorpType dump populated at app startup so CodeService picks up the new flag.
     cache.delete(Code.CORP_TYPE.value)
 
 
-def _express_checkout_headers(jwt, azp: str = "partner-client"):
-    token = jwt.create_jwt(
-        get_claims(role=Role.CREATE_EXPRESS_CHECKOUT_INVOICE.value, azp=azp),
-        token_header,
-    )
+def _express_checkout_headers(jwt, azp: str = "partner-client", tenant_key: str | None = TENANT_KEY):
+    claims = get_claims(role=Role.CREATE_EXPRESS_CHECKOUT_INVOICE.value, azp=azp)
+    if tenant_key:
+        claims["tenant_key"] = tenant_key
+    token = jwt.create_jwt(claims, token_header)
     return {"Authorization": f"Bearer {token}", "content-type": "application/json"}
 
 
@@ -147,6 +151,20 @@ def test_create_express_checkout_invoice_rejected_when_corp_type_disabled(sessio
     )
     assert rv.status_code == 400
     assert rv.json.get("type") == "EXPRESS_CHECKOUT_NOT_ENABLED"
+
+
+@pytest.mark.parametrize("tenant_key", ["OTHER_TENANT", None])
+def test_create_express_checkout_invoice_rejected_for_other_tenant(session, client, jwt, app, tenant_key):
+    """POST /payment-requests returns 403 when the SA's tenant doesn't own the corp type, or it has no tenant."""
+    _enable_express_checkout()
+
+    rv = client.post(
+        "/api/v1/payment-requests",
+        data=json.dumps(get_payment_request()),
+        headers=_express_checkout_headers(jwt, tenant_key=tenant_key),
+    )
+    assert rv.status_code == 403
+    assert rv.json.get("type") == "EXPRESS_CHECKOUT_TENANT_MISMATCH"
 
 
 def test_get_payment_link_returns_invoice(session, client, jwt, app):
@@ -666,3 +684,115 @@ def test_issuing_link_refused_when_cas_balance_differs(session, client, jwt, app
     mock_reverse.assert_not_called()
     assert InvoiceModel.find_by_id(invoice.id).payment_method_code == PaymentMethod.ONLINE_BANKING.value
     assert InvoicePaymentLinkModel.query.filter_by(invoice_id=invoice.id).count() == 0
+
+
+def _redeem_to_real_account(token: str, invoice_id: int, auth_account_id: str = "9999"):
+    """Stand the invoice on a real account with a branch, and consume the link, as redemption does."""
+    real_account = factory_payment_account(auth_account_id=auth_account_id)
+    real_account.name = "Payer Account"
+    real_account.branch_name = "Payer Branch"
+    real_account.save()
+    invoice = InvoiceModel.find_by_id(invoice_id)
+    invoice.payment_account_id = real_account.id
+    invoice.save()
+    PaymentLinkService.mark_linked(InvoicePaymentLinkModel.find_by_token(token))
+
+
+def _assert_payer_hidden(payment_account: dict):
+    assert payment_account["accountId"] is None
+    assert payment_account["accountName"] is None
+    assert payment_account["branchName"] is None
+
+
+@pytest.mark.parametrize("redeemed", [False, True])
+def test_tenant_reads_invoice_and_receipts(session, client, jwt, app, redeemed):
+    """The partner SA reads its tenant's invoice and receipts before and after redemption, without payer details."""
+    _enable_express_checkout()
+    token, invoice_id = _create_express_checkout_invoice(client, jwt)
+    _settle_invoice(invoice_id)
+    if redeemed:
+        _redeem_to_real_account(token, invoice_id)
+    headers = _express_checkout_headers(jwt)
+
+    rv = client.get(f"/api/v1/payment-requests/{invoice_id}", headers=headers)
+    assert rv.status_code == 200
+    assert rv.json["id"] == invoice_id
+    _assert_payer_hidden(rv.json["paymentAccount"])
+
+    rv = client.get(f"/api/v1/payment-requests/{invoice_id}/receipts", headers=headers)
+    assert rv.status_code == 200
+    assert rv.json["receiptNumber"]
+    _assert_payer_hidden(rv.json["invoice"]["paymentAccount"])
+
+    with patch("pay_api.services.receipt.get_service_account_token", return_value="sa-token") as mock_sa_token:
+        rv = client.post(
+            f"/api/v1/payment-requests/{invoice_id}/receipts", data=json.dumps(RECEIPT_BODY), headers=headers
+        )
+    assert mock_sa_token.called
+    assert rv.status_code == 201
+    assert rv.headers["Content-Type"] == "application/pdf"
+
+
+def test_other_tenant_cannot_read_or_delete(session, client, jwt, app):
+    """A partner SA from another tenant gets 403 on the invoice, its receipts and DELETE."""
+    _enable_express_checkout()
+    _, invoice_id = _create_express_checkout_invoice(client, jwt)
+    _settle_invoice(invoice_id)
+    headers = _express_checkout_headers(jwt, azp="other-client", tenant_key="OTHER_TENANT")
+
+    assert client.get(f"/api/v1/payment-requests/{invoice_id}", headers=headers).status_code == 403
+    assert client.get(f"/api/v1/payment-requests/{invoice_id}/receipts", headers=headers).status_code == 403
+    assert client.delete(f"/api/v1/payment-requests/{invoice_id}", headers=headers).status_code == 403
+
+
+@pytest.mark.parametrize("redeemed", [False, True])
+def test_tenant_deletes_unpaid_invoice(session, client, jwt, app, redeemed):
+    """The partner SA can delete an unpaid invoice of its tenant, before and after redemption."""
+    _enable_express_checkout()
+    token, invoice_id = _create_express_checkout_invoice(client, jwt)
+    if redeemed:
+        _redeem_to_real_account(token, invoice_id)
+
+    rv = client.delete(f"/api/v1/payment-requests/{invoice_id}", headers=_express_checkout_headers(jwt))
+    assert rv.status_code == 202
+
+
+def test_tenant_cannot_delete_paid_invoice(session, client, jwt, app):
+    """The usual delete guards still apply: a paid invoice is refused."""
+    _enable_express_checkout()
+    _, invoice_id = _create_express_checkout_invoice(client, jwt)
+    _settle_invoice(invoice_id)
+
+    rv = client.delete(f"/api/v1/payment-requests/{invoice_id}", headers=_express_checkout_headers(jwt))
+    assert rv.status_code == 400
+    assert rv.json.get("type") == "COMPLETED_PAYMENT"
+
+
+def test_tenant_cannot_patch_invoice(session, client, jwt, app):
+    """PATCH stays on account auth, so the partner SA can't change a redeemed invoice's payment method."""
+    _enable_express_checkout()
+    token, invoice_id = _create_express_checkout_invoice(client, jwt)
+    _redeem_to_real_account(token, invoice_id)
+
+    with patch("pay_api.services.invoice.check_auth", side_effect=Forbidden()) as mock_auth:
+        rv = client.patch(
+            f"/api/v1/payment-requests/{invoice_id}",
+            data=json.dumps({"methodOfPayment": PaymentMethod.ONLINE_BANKING.value}),
+            headers=_express_checkout_headers(jwt),
+        )
+    assert mock_auth.called
+    assert rv.status_code == 403
+
+
+def test_deleted_invoice_link_cannot_start_transaction(session, client, jwt, app):
+    """After the partner deletes the invoice, the payer's link can no longer start a payment."""
+    _enable_express_checkout()
+    token, invoice_id = _create_express_checkout_invoice(client, jwt)
+    PaymentService.delete_invoice(invoice_id)
+
+    rv = client.post(
+        f"/api/v1/payment-links/{token}/transactions",
+        data=json.dumps(TRANSACTION_BODY),
+        headers={"content-type": "application/json"},
+    )
+    assert rv.status_code == 400

@@ -39,7 +39,7 @@ from pay_api.utils.enums import (
 )
 from pay_api.utils.errors import Error
 from pay_api.utils.product_auth_util import ProductAuthUtil
-from pay_api.utils.user_context import user_context
+from pay_api.utils.user_context import UserContext, user_context
 from pay_api.utils.util import get_local_formatted_date, hide_stub_account
 
 from .auth import get_service_account_token
@@ -65,6 +65,7 @@ class Receipt:  # pylint: disable=too-many-instance-attributes
         filing_data: dict[str, Any],
         skip_auth_check: bool = False,
         use_service_account: bool = False,
+        allow_tenant_access: bool = False,
         **kwargs,
     ):
         """Create receipt.
@@ -78,7 +79,9 @@ class Receipt:  # pylint: disable=too-many-instance-attributes
             "reportName": filing_data.pop("fileName", "payment_receipt"),
         }
 
-        template_vars = Receipt.get_receipt_details(filing_data, invoice_identifier, skip_auth_check)
+        template_vars = Receipt.get_receipt_details(
+            filing_data, invoice_identifier, skip_auth_check, allow_tenant_access=allow_tenant_access
+        )
         template_vars.update(filing_data)
 
         receipt_dict["templateVars"] = template_vars
@@ -99,7 +102,13 @@ class Receipt:  # pylint: disable=too-many-instance-attributes
         return pdf_response
 
     @staticmethod
-    def get_receipt_details(filing_data, invoice_identifier, skip_auth_check, include_links: bool = True):
+    def get_receipt_details(
+        filing_data,
+        invoice_identifier,
+        skip_auth_check,
+        include_links: bool = True,
+        allow_tenant_access: bool = False,
+    ):
         """Return receipt details.
 
         `include_links=False` for callers outside pay-api, where url_for can't build `_links`.
@@ -117,7 +126,10 @@ class Receipt:  # pylint: disable=too-many-instance-attributes
                 invoice_data = Invoice.find_product_invoice_id(invoice_identifier, products)
             else:
                 invoice_data = Invoice.find_by_id(
-                    invoice_identifier, skip_auth_check=skip_auth_check, allow_linking_key=True
+                    invoice_identifier,
+                    skip_auth_check=skip_auth_check,
+                    allow_linking_key=True,
+                    allow_tenant_access=allow_tenant_access,
                 )
 
         is_pending_invoice = (
@@ -154,6 +166,7 @@ class Receipt:  # pylint: disable=too-many-instance-attributes
             hide_stub_account(
                 invoice_data.asdict(include_links=include_links),
                 InvoicePaymentLinkModel.is_unredeemed_for_invoice(invoice_data.id),
+                hide_payer=allow_tenant_access and bool(UserContext().tenant_key),
             ),
             {},
         )
