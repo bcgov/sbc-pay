@@ -22,6 +22,7 @@ from pay_api.services import ReceiptService
 from pay_api.utils.auth import jwt as _jwt
 from pay_api.utils.endpoints_enums import EndpointEnum
 from pay_api.utils.errors import Error
+from pay_api.utils.user_context import UserContext
 
 bp = Blueprint(
     "INVOICE_RECEIPTS",
@@ -37,7 +38,9 @@ def get_invoice_receipt(invoice_id):
     """Return the receipt details."""
     current_app.logger.info("<get_invoice_receipt")
     try:
-        receipt_details = ReceiptService.get_receipt_details({}, invoice_id, skip_auth_check=False)
+        receipt_details = ReceiptService.get_receipt_details(
+            {}, invoice_id, skip_auth_check=False, allow_tenant_access=True
+        )
         receipt_details.pop("paymentMethodDescription", None)
         # This is because NAMES isn't flexible
         receipt_details.pop("isSubmission", None)
@@ -61,7 +64,13 @@ def post_invoice_receipt(invoice_id):
         if not valid_format:
             return error_to_response(Error.INVALID_REQUEST, invalid_params=schema_utils.serialize(errors))
 
-        pdf = ReceiptService.create_receipt(invoice_id, request_json)
+        # Partner service accounts aren't report-api clients, so render with pay-api's own token.
+        pdf = ReceiptService.create_receipt(
+            invoice_id,
+            request_json,
+            allow_tenant_access=True,
+            use_service_account=bool(UserContext().tenant_key),
+        )
         current_app.logger.info("<InvoiceReceipt received pdf")
         response = Response(pdf, 201)
         file_name = request_json.get("fileName")

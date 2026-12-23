@@ -424,11 +424,16 @@ def is_string_empty(val: str):
     return not (val and val.strip())
 
 
-def hide_stub_account(invoice_dto: dict, is_unredeemed_link: bool = False) -> dict:
-    """Blank the account number on a serialized invoice standing on an internal stub account, in place."""
+def hide_stub_account(invoice_dto: dict, is_unredeemed_link: bool = False, hide_payer: bool = False) -> dict:
+    """Blank the account details on a serialized invoice, in place.
+
+    Applies to invoices on an internal stub account, and to any invoice when `hide_payer` is set
+    (partner service-account reads must not see the payer's account).
+    """
     account = invoice_dto.get("payment_account") or {}
     account_id = str(account.get("account_id") or "")
-    if account_id and (not account_id.isdigit() or is_unredeemed_link):
+    if hide_payer or (account_id and (not account_id.isdigit() or is_unredeemed_link)):
         account["account_id"] = None
         account["account_name"] = None
+        account["branch_name"] = None
     return invoice_dto

@@ -2,7 +2,9 @@
 #
 # Provision native Pub/Sub webhook delivery for partners that have a webhook
 # configured in partners.sh. This script expects provision.sh to have already
-# created the partner event topic and its partner-specific DLQ.
+# created the partner event topic and its partner-specific DLQ, and the delivery
+# service account (sa-pay-events-webhook-delivery) to exist. That SA is created
+# by bcregistry-sre Terraform, not by this script.
 #
 # Usage:
 #   ./provision-webhooks.sh plan    <env> [partner]
@@ -64,23 +66,16 @@ sub_exists() {
     gcloud pubsub subscriptions describe "$1" --project="$PROJECT" &>/dev/null
 }
 
-ensure_delivery_service_account() {
+# The delivery SA and its Token Creator grant to the Pub/Sub service agent are
+# managed in bcregistry-sre Terraform (gcp/terraform/_config_project_<env>.auto.tfvars).
+require_delivery_service_account() {
     if gcloud iam service-accounts describe "$WEBHOOK_DELIVERY_SA_EMAIL" --project="$PROJECT" &>/dev/null; then
         echo "  [=] delivery service account exists: $WEBHOOK_DELIVERY_SA_EMAIL"
-    else
-        echo "  [+] create delivery service account: $WEBHOOK_DELIVERY_SA_EMAIL"
-        run gcloud iam service-accounts create "$WEBHOOK_DELIVERY_SA_NAME" \
-            --project="$PROJECT" \
-            --display-name="Partner payment-event webhook delivery" \
-            --quiet
+        return
     fi
-
-    echo "  [+] grant Token Creator -> $PUBSUB_AGENT on $WEBHOOK_DELIVERY_SA_EMAIL"
-    run gcloud iam service-accounts add-iam-policy-binding "$WEBHOOK_DELIVERY_SA_EMAIL" \
-        --project="$PROJECT" \
-        --member="$PUBSUB_AGENT" \
-        --role="roles/iam.serviceAccountTokenCreator" \
-        --quiet >/dev/null
+    echo "error: $WEBHOOK_DELIVERY_SA_EMAIL not found. It is created by bcregistry-sre Terraform" >&2
+    echo "       (gcp/terraform/_config_project_${ENV}.auto.tfvars, project $PROJECT); apply that first." >&2
+    [[ "$CMD" == "plan" ]] || exit 1
 }
 
 grant_dlq_permissions() {
@@ -180,7 +175,7 @@ fi
 
 case "$CMD" in
     plan|apply)
-        ensure_delivery_service_account
+        require_delivery_service_account
         for partner in $SCOPE; do apply_partner "$partner"; done
         ;;
     destroy)
