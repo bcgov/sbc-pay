@@ -1100,7 +1100,7 @@ def _publish_payment_event(inv: InvoiceModel):
     status_code = PaymentStatus.COMPLETED.value
     payload = PaymentTransactionService.create_event_payload(invoice=inv, status_code=status_code)
     try:
-        gcp_queue_publisher.publish_to_queue(
+        published = gcp_queue_publisher.publish_to_queue(
             QueueMessage(
                 source=QueueSources.PAY_QUEUE.value,
                 message_type=QueueMessageTypes.PAYMENT.value,
@@ -1115,7 +1115,8 @@ def _publish_payment_event(inv: InvoiceModel):
             ),
         )
         # Stamp partner_notified_at on the express-checkout link row (no-op otherwise).
-        PaymentLinkService.stamp_partner_notified(inv.id)
+        if published:
+            PaymentLinkService.stamp_partner_notified(inv.id)
     except Exception as e:  # NOQA pylint: disable=broad-except
         current_app.logger.error(e)
         current_app.logger.warning("Notification to Queue failed for the Payment Event - %s", payload)

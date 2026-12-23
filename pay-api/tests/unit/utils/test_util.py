@@ -164,15 +164,30 @@ def test_validate_redirect_url(app, redirect_url, valid_urls, expected_result):
 # get_topic_for_corp_type
 # ---------------------------------------------------------------------------
 def test_get_topic_partner_returns_config_value(session, app):
-    """Express-checkout-enabled corp type resolves to its dedicated app.config value."""
+    """Express-checkout corp type resolves to its dedicated app.config value."""
     app.config["CP_PAY_TOPIC"] = "pay-events-cp-dev"
-    with app.app_context(), patch("pay_api.services.code.Code.is_express_checkout_enabled", return_value=True):
-        assert get_topic_for_corp_type("CP") == "pay-events-cp-dev"
+    try:
+        with app.app_context(), patch("pay_api.services.code.Code.is_express_checkout_enabled", return_value=True):
+            assert get_topic_for_corp_type("CP") == "pay-events-cp-dev"
+    finally:
+        app.config.pop("CP_PAY_TOPIC", None)
+
+
+def test_get_topic_standard_flow_partner_returns_config_value(session, app):
+    """Partner topic env var opts a corp type in without express checkout and overrides the product topic."""
+    app.config["BUSINESS_PAY_TOPIC"] = "business-pay-dev"
+    app.config["CP_PAY_TOPIC"] = "pay-events-cp-dev"
+    try:
+        with app.app_context(), patch("pay_api.services.code.Code.is_express_checkout_enabled", return_value=False):
+            assert get_topic_for_corp_type("CP") == "pay-events-cp-dev"
+    finally:
+        app.config.pop("CP_PAY_TOPIC", None)
 
 
 def test_get_topic_partner_config_missing_returns_none(session, app):
-    """Express-checkout enabled but the config key isn't set — return None (nothing to publish to)."""
+    """Express checkout enabled but no partner topic — None, never the internal product topic."""
     app.config.pop("CP_PAY_TOPIC", None)
+    app.config["BUSINESS_PAY_TOPIC"] = "business-pay-dev"
     with app.app_context(), patch("pay_api.services.code.Code.is_express_checkout_enabled", return_value=True):
         assert get_topic_for_corp_type("CP") is None
 
@@ -187,6 +202,7 @@ def test_get_topic_nro_returns_namex_topic(session, app):
 def test_get_topic_business_product_returns_business_topic(session, app):
     """A BUSINESS-product corp type (CP) routes to BUSINESS_PAY_TOPIC when not express-checkout enabled."""
     app.config["BUSINESS_PAY_TOPIC"] = "business-pay-dev"
+    app.config.pop("CP_PAY_TOPIC", None)
     with app.app_context(), patch("pay_api.services.code.Code.is_express_checkout_enabled", return_value=False):
         # CP is BUSINESS product by default.
         assert get_topic_for_corp_type("CP") == "business-pay-dev"

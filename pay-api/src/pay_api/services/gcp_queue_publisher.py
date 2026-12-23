@@ -23,8 +23,8 @@ class QueueMessage:
     attributes: dict[str, str] | None = None
 
 
-def publish_to_queue(queue_message: QueueMessage):
-    """Publish to GCP PubSub Queue using queue."""
+def publish_to_queue(queue_message: QueueMessage) -> bool:
+    """Publish to GCP PubSub Queue using queue. Return False when skipped for lack of a topic."""
     if queue_message.topic is None:
         current_app.logger.info(
             "Skipping queue message topic not set. source=%s type=%s corp_type=%s",
@@ -32,7 +32,7 @@ def publish_to_queue(queue_message: QueueMessage):
             queue_message.message_type,
             queue_message.corp_type,
         )
-        return
+        return False
 
     # Create a SimpleCloudEvent from the QueueMessage
     cloud_event = SimpleCloudEvent(
@@ -53,3 +53,4 @@ def publish_to_queue(queue_message: QueueMessage):
     if queue_message.attributes:
         kwargs.update({k: str(v) for k, v in queue_message.attributes.items() if v is not None})
     queue.publish(queue_message.topic, GcpQueue.to_queue_message(cloud_event), **kwargs)
+    return True
