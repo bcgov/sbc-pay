@@ -18,6 +18,22 @@ Feature: SecuredView behaviour
     Then create should be allowed
     And edit should be allowed
 
+  Scenario: User with view role only sees the details icon
+    Given the SecuredView is loaded
+    And a user is logged in with role "pay_admin_view"
+    When we check the list row actions
+    Then only the details icon should be shown
+
+  Scenario: User with edit role sees the edit icon
+    Given the SecuredView is loaded
+    And a user is logged in with roles "pay_admin_view" and "pay_admin_edit"
+    When we check the list row actions
+    Then only the edit icon should be shown
+
+  Scenario: Details page shows the same fields as the form
+    Given the SecuredView is loaded
+    Then the details fields should match the form fields
+
   Scenario: Inaccessible view redirects to login on first attempt
     Given the SecuredView is loaded
     When the inaccessible view is requested

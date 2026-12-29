@@ -16,6 +16,7 @@ limitations under the License.
 from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
+from flask import has_request_context
 from flask_admin.contrib import sqla
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm.attributes import flag_modified
@@ -66,6 +67,23 @@ class SecuredView(sqla.ModelView):
     column_display_pk = True
 
     can_delete = False
+
+    @property
+    def can_view_details(self):
+        """Return if user can only view; editors use the edit form instead."""
+        # Flask-Admin also reads this at startup, before there is a user to check.
+        if not has_request_context():
+            return True
+
+        # Only show pencil (edit) or eye (view) icon so we can for not edit
+        return self._has_role(self.view_role) and not self.can_edit
+
+    def get_details_columns(self):
+        """Show the same fields as the edit form on the details page."""
+        return self.get_column_names(
+            only_columns=self.form_columns,
+            excluded_columns=self.column_details_exclude_list,
+        )
 
     @property
     def can_create(self):

@@ -14,6 +14,11 @@ Feature: FeeSchedule admin view
     Given the FeeSchedule admin view is loaded
     Then the default sort column should be "corp_type_code"
 
+  Scenario: Details page shows distribution code values
+    Given the FeeSchedule admin view is loaded
+    When the distribution codes are shown on the details page
+    Then the distribution codes should be "Code A (112.32041.35301.1278.3200000), Code B (113.32042.35302.1279.3200001)"
+
   Scenario: Audit fields are stripped from the create form
     Given the FeeSchedule admin view is loaded
     When the FeeSchedule create form is generated
