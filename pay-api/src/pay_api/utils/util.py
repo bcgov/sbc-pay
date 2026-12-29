@@ -334,7 +334,7 @@ def get_topic_for_corp_type(corp_type: str):
     """Return a topic to direct the queue message to.
 
     A partner opts in to payment events by having `<CORP_TYPE_UPPER>_PAY_TOPIC` set
-    (loaded from env at boot), for both standard and express-checkout flows. Webhook
+    (declared in each service's config), for both standard and express-checkout flows. Webhook
     delivery is a push subscription on that topic, so nothing here knows about it.
     """
     # Will fix this promptly and move this away so it doesn't cause circular dependencies.
