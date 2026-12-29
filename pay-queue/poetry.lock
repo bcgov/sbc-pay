@@ -2549,8 +2549,8 @@ werkzeug = "^3.1.9"
 [package.source]
 type = "git"
 url = "https://github.com/sumesh85/sbc-pay.git"
-reference = "35673-unpaid-invoice-cleanup"
-resolved_reference = "2974f38a808ce7faefb4bd2e9f4d8d4e557d27aa"
+reference = "35968"
+resolved_reference = "0dbf0d1332299be1e35ec62ac8fdc035afe54f1a"
 subdirectory = "pay-api"
 
 [[package]]
@@ -3803,4 +3803,4 @@ propcache = ">=0.2.1"
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.12"
-content-hash = "2617c02d7731e854dedf862212cff49eebc948e1c8f6e9df99f3aa8177aa01d0"
+content-hash = "4d8465d21966e5c3f9f17d5e3daa6f395f55d2e260224edd75b5b979499aedc2"

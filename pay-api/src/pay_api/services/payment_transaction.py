@@ -620,7 +620,7 @@ class PaymentTransaction:  # pylint: disable=too-many-instance-attributes, too-m
 
         try:
             topic = get_topic_for_corp_type(invoice.corp_type_code)
-            gcp_queue_publisher.publish_to_queue(
+            published = gcp_queue_publisher.publish_to_queue(
                 QueueMessage(
                     source=QueueSources.PAY_API.value,
                     message_type=QueueMessageTypes.PAYMENT.value,
@@ -635,7 +635,8 @@ class PaymentTransaction:  # pylint: disable=too-many-instance-attributes, too-m
                 )
             )
             # Stamp partner_notified_at on the express-checkout link row (no-op otherwise).
-            PaymentLinkService.stamp_partner_notified(invoice.id)
+            if published:
+                PaymentLinkService.stamp_partner_notified(invoice.id)
 
         except Exception:  # NOQA pylint: disable=broad-except
             current_app.logger.exception(

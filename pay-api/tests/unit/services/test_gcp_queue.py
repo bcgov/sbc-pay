@@ -58,7 +58,7 @@ def test_publish_to_queue_success(app, mock_credentials, mock_publisher_client):
                 topic="projects/project-id/topics/topic",
             )
 
-            publish_to_queue(queue_message)
+            assert publish_to_queue(queue_message) is True
             mock_publisher.assert_called_once_with("projects/project-id/topics/topic", ANY)
 
 
@@ -72,8 +72,8 @@ def test_publish_to_queue_no_topic(app, mock_credentials, mock_publisher_client)
                 payload={"key": "value"},
                 topic=None,
             )
-            publish_to_queue(queue_message)
-            mock_publisher.publish.assert_not_called()
+            assert publish_to_queue(queue_message) is False
+            mock_publisher.assert_not_called()
 
 
 @pytest.mark.skip(reason="ADHOC only test.")

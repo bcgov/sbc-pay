@@ -231,6 +231,11 @@ class PaymentSystemService(ABC):  # pylint: disable=too-many-instance-attributes
                     payload=payload,
                     topic=get_topic_for_corp_type(invoice.corp_type_code),
                     corp_type=invoice.corp_type_code,
+                    attributes={
+                        "statusCode": transaction_status,
+                        "corpTypeCode": invoice.corp_type_code,
+                        "paymentMethod": invoice.payment_method_code,
+                    },
                 )
             )
         except Exception as e:  # NOQA pylint: disable=broad-except
