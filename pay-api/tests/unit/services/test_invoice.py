@@ -232,3 +232,9 @@ def test_payment_deadline_vars():
     """Assert the due date is formatted for templates."""
     assert Invoice_service.payment_deadline_vars(date(2026, 12, 9)) == {"paymentDueDate": "December 9, 2026"}
     assert Invoice_service.payment_deadline_vars(None) == {}
+
+
+def test_payment_submit_by_vars():
+    """Assert the submit-by date is 5 days before the due date."""
+    assert Invoice_service.payment_submit_by_vars(date(2026, 12, 15)) == {"paymentSubmitByDate": "December 10, 2026"}
+    assert Invoice_service.payment_submit_by_vars(None) == {}
