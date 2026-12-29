@@ -97,7 +97,8 @@ class UnpaidInvoiceNotifyTask:  # pylint:disable=too-few-public-methods
                     "transactionAmount": float(total[0][0]),
                     "cfsAccountId": cfs_account.cfs_account,
                     "authAccountId": pay_account.auth_account_id,
-                    **InvoiceService.payment_deadline_vars(cls._earliest_due_date(payment_account_id)),
+                    **InvoiceService.payment_deadline_vars(due_date := cls._earliest_due_date(payment_account_id)),
+                    **InvoiceService.payment_submit_by_vars(due_date),
                 }
                 mailer.publish_mailer_events(
                     QueueMessageTypes.PAYMENT_PENDING.value,

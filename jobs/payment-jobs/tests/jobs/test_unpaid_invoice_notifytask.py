@@ -285,6 +285,7 @@ def test_unpaid_invoice_due_date_is_earliest(session):
             UnpaidInvoiceNotifyTask.notify_unpaid_invoices()
     params = mock_mailer.call_args.args[2]
     assert params["paymentDueDate"] == "December 14, 2026"
+    assert params["paymentSubmitByDate"] == "December 9, 2026"
 
 
 def test_unpaid_invoice_no_due_date_for_partial_only(session):
@@ -308,3 +309,4 @@ def test_unpaid_invoice_no_due_date_for_partial_only(session):
             UnpaidInvoiceNotifyTask.notify_unpaid_invoices()
     params = mock_mailer.call_args.args[2]
     assert "paymentDueDate" not in params
+    assert "paymentSubmitByDate" not in params

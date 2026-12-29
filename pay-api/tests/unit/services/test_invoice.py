@@ -22,6 +22,7 @@ from unittest.mock import patch
 
 import pytest
 import pytz
+from freezegun import freeze_time
 
 from pay_api.exceptions import BusinessException
 from pay_api.models import FeeSchedule
@@ -232,3 +233,18 @@ def test_payment_deadline_vars():
     """Assert the due date is formatted for templates."""
     assert Invoice_service.payment_deadline_vars(date(2026, 12, 9)) == {"paymentDueDate": "December 9, 2026"}
     assert Invoice_service.payment_deadline_vars(None) == {}
+
+
+@pytest.mark.parametrize(
+    "now, expected",
+    [
+        ("2026-12-01T18:00:00Z", {"paymentSubmitByDate": "December 10, 2026"}),
+        ("2026-12-10T18:00:00Z", {"paymentSubmitByDate": "December 10, 2026"}),
+        ("2026-12-11T18:00:00Z", {}),
+    ],
+)
+def test_payment_submit_by_vars(session, now, expected):
+    """Assert the submit-by date is 5 days before the due date and dropped once it has passed."""
+    with freeze_time(now):
+        assert Invoice_service.payment_submit_by_vars(date(2026, 12, 15)) == expected
+    assert Invoice_service.payment_submit_by_vars(None) == {}
