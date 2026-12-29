@@ -16,7 +16,7 @@
 import functools
 import re
 
-from flask import g, request
+from flask import g, has_request_context, request
 
 from pay_api.utils.enums import Role
 
@@ -164,6 +164,11 @@ class UserContext:  # pylint: disable=too-many-instance-attributes
     def name(self) -> str:
         """Return the name."""
         return self._name
+
+
+def is_partner_tenant_request() -> bool:
+    """Return True when the caller is a partner service account (token carries a tenant_key)."""
+    return has_request_context() and bool(UserContext().tenant_key)
 
 
 def user_context(function):

@@ -40,7 +40,7 @@ from pay_api.services.payment_account import PaymentAccount as PaymentAccountSer
 from pay_api.utils.constants import MAKE_PAYMENT
 from pay_api.utils.enums import InvoiceStatus, PaymentMethod, QueueSources
 from pay_api.utils.errors import Error
-from pay_api.utils.user_context import UserContext, _get_token, user_context
+from pay_api.utils.user_context import UserContext, _get_token, is_partner_tenant_request, user_context
 from pay_api.utils.util import get_str_by_path, hide_stub_account
 
 _TOKEN_LEN = 21
@@ -239,6 +239,7 @@ class PaymentLinkService:
         result = hide_stub_account(
             invoice.asdict(include_dynamic_fields=True),
             is_guest or InvoicePaymentLinkModel.is_unredeemed_for_invoice(link.invoice_id),
+            hide_payer=is_partner_tenant_request(),
         )
         if link.return_url:
             result["returnUrl"] = link.return_url

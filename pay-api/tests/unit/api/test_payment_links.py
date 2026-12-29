@@ -784,6 +784,29 @@ def test_tenant_cannot_patch_invoice(session, client, jwt, app):
     assert rv.status_code == 403
 
 
+def test_tenant_cannot_use_legacy_invoices_route(session, client, jwt, app):
+    """The legacy /invoices route stays on account auth for partner service accounts."""
+    _enable_express_checkout()
+    _, invoice_id = _create_express_checkout_invoice(client, jwt)
+
+    with patch("pay_api.services.invoice.check_auth", side_effect=Forbidden()) as mock_auth:
+        rv = client.get(f"/api/v1/payment-requests/{invoice_id}/invoices", headers=_express_checkout_headers(jwt))
+    assert mock_auth.called
+    assert rv.status_code == 403
+
+
+def test_tenant_reading_redeemed_payment_link_gets_no_payer_details(session, client, jwt, app):
+    """A partner SA holding the link gets the redeemed invoice without the payer's account."""
+    _enable_express_checkout()
+    token, invoice_id = _create_express_checkout_invoice(client, jwt)
+    _redeem_to_real_account(token, invoice_id)
+
+    rv = client.get(f"/api/v1/payment-links/{token}", headers=_express_checkout_headers(jwt))
+    assert rv.status_code == 200
+    assert rv.json["id"] == invoice_id
+    _assert_payer_hidden(rv.json["paymentAccount"])
+
+
 def test_deleted_invoice_link_cannot_start_transaction(session, client, jwt, app):
     """After the partner deletes the invoice, the payer's link can no longer start a payment."""
     _enable_express_checkout()

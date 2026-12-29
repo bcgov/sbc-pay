@@ -483,7 +483,7 @@ class PaymentService:  # pylint: disable=too-few-public-methods
         """Update invoice related records."""
         current_app.logger.debug("<update_invoice")
 
-        invoice = Invoice.find_by_id(invoice_id, skip_auth_check=False)
+        invoice = Invoice.find_by_id(invoice_id, skip_auth_check=False, allow_tenant_access=False)
         if is_apply_credit:
             cls._apply_credit(invoice)
         else:
@@ -548,10 +548,10 @@ class PaymentService:  # pylint: disable=too-few-public-methods
         current_app.logger.debug(">delete_invoice")
 
     @classmethod
-    def accept_delete(cls, invoice_id: int, allow_tenant_access: bool = False):  # pylint: disable=too-many-locals,too-many-statements
+    def accept_delete(cls, invoice_id: int):  # pylint: disable=too-many-locals,too-many-statements
         """Mark payment related records to be deleted."""
         current_app.logger.debug("<accept_delete")
-        invoice = Invoice.find_by_id(invoice_id, one_of_roles=[EDIT_ROLE], allow_tenant_access=allow_tenant_access)
+        invoice = Invoice.find_by_id(invoice_id, one_of_roles=[EDIT_ROLE])
 
         _check_if_invoice_can_be_deleted(invoice)
         invoice.invoice_status_code = InvoiceStatus.DELETE_ACCEPTED.value

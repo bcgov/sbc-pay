@@ -446,9 +446,13 @@ class Invoice:  # pylint: disable=too-many-instance-attributes,too-many-public-m
         skip_auth_check: bool = False,
         one_of_roles=ALL_ALLOWED_ROLES,
         allow_linking_key: bool = False,
-        allow_tenant_access: bool = False,
+        allow_tenant_access: bool = True,
     ):
-        """Find invoice by id."""
+        """Find invoice by id.
+
+        Partner service accounts can reach invoices of their tenant's corp types; pass
+        `allow_tenant_access=False` from write paths they must not use.
+        """
         invoice_dao = InvoiceModel.find_by_id(identifier)
 
         if not invoice_dao:
