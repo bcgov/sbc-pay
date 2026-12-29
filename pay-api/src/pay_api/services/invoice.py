@@ -644,12 +644,11 @@ class Invoice:  # pylint: disable=too-many-instance-attributes,too-many-public-m
 
     @staticmethod
     def payment_submit_by_vars(due_date: date | None) -> dict[str, str]:
-        """Return the OB submit-by date (due date - 5 days) for PDF and email, omitted once that day has passed."""
+        """Return the OB submit-by date (due date - 5 days) for PDF and email."""
         if not due_date:
             return {}
         submit_by = due_date - timedelta(days=OB_SUBMIT_BEFORE_DAYS)
-        today = datetime.now(pytz.timezone(current_app.config["LEGISLATIVE_TIMEZONE"])).date()
-        return {"paymentSubmitByDate": submit_by.strftime(PAYMENT_DUE_DATE_FORMAT)} if submit_by >= today else {}
+        return {"paymentSubmitByDate": submit_by.strftime(PAYMENT_DUE_DATE_FORMAT)}
 
     @staticmethod
     @user_context
