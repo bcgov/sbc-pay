@@ -16,7 +16,7 @@
 import functools
 import re
 
-from flask import g, request
+from flask import g, has_request_context, request
 
 from pay_api.utils.enums import Role
 
@@ -66,6 +66,7 @@ class UserContext:  # pylint: disable=too-many-instance-attributes
         self._name = token_info.get("name", None)
         self._product_code: str = token_info.get("product_code", None)
         self._client_id: str = _sanitize_user_sub(token_info.get("azp", None) or token_info.get("clientId", None))
+        self._tenant_key: str = token_info.get("tenant_key", None)
         self._permission = _get_permission()
         self.original_username = get_original_username(self.is_system())
         self.original_sub = get_original_user_sub(self.is_system())
@@ -129,6 +130,11 @@ class UserContext:  # pylint: disable=too-many-instance-attributes
         """Return the OAuth client id (JWT azp claim); populated for service-account tokens."""
         return self._client_id
 
+    @property
+    def tenant_key(self) -> str:
+        """Return the partner tenant key (JWT tenant_key claim) set on partner service accounts."""
+        return self._tenant_key
+
     def has_role(self, role_name: str) -> bool:
         """Return True if the user has the role."""
         return role_name in self._roles
@@ -158,6 +164,11 @@ class UserContext:  # pylint: disable=too-many-instance-attributes
     def name(self) -> str:
         """Return the name."""
         return self._name
+
+
+def is_partner_tenant_request() -> bool:
+    """Return True when the caller is a partner service account (token carries a tenant_key)."""
+    return has_request_context() and bool(UserContext().tenant_key)
 
 
 def user_context(function):

@@ -38,7 +38,9 @@ def get_invoice_by_id(invoice_id):
     try:
         response = {"items": []}
 
-        response["items"].append(InvoiceService.find_by_id(invoice_id, allow_linking_key=True).asdict())
+        response["items"].append(
+            InvoiceService.find_by_id(invoice_id, allow_linking_key=True, allow_tenant_access=False).asdict()
+        )
     except BusinessException as exception:
         return exception.response()
     return jsonify(response), HTTPStatus.OK

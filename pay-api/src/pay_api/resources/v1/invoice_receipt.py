@@ -22,6 +22,7 @@ from pay_api.services import ReceiptService
 from pay_api.utils.auth import jwt as _jwt
 from pay_api.utils.endpoints_enums import EndpointEnum
 from pay_api.utils.errors import Error
+from pay_api.utils.user_context import is_partner_tenant_request
 
 bp = Blueprint(
     "INVOICE_RECEIPTS",
@@ -61,7 +62,8 @@ def post_invoice_receipt(invoice_id):
         if not valid_format:
             return error_to_response(Error.INVALID_REQUEST, invalid_params=schema_utils.serialize(errors))
 
-        pdf = ReceiptService.create_receipt(invoice_id, request_json)
+        # Partner service accounts aren't report-api clients, so render with pay-api's own token.
+        pdf = ReceiptService.create_receipt(invoice_id, request_json, use_service_account=is_partner_tenant_request())
         current_app.logger.info("<InvoiceReceipt received pdf")
         response = Response(pdf, 201)
         file_name = request_json.get("fileName")

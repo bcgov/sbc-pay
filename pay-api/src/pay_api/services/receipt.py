@@ -39,7 +39,7 @@ from pay_api.utils.enums import (
 )
 from pay_api.utils.errors import Error
 from pay_api.utils.product_auth_util import ProductAuthUtil
-from pay_api.utils.user_context import user_context
+from pay_api.utils.user_context import is_partner_tenant_request, user_context
 from pay_api.utils.util import get_local_formatted_date, hide_stub_account
 
 from .auth import get_service_account_token
@@ -154,6 +154,7 @@ class Receipt:  # pylint: disable=too-many-instance-attributes
             hide_stub_account(
                 invoice_data.asdict(include_links=include_links),
                 InvoicePaymentLinkModel.is_unredeemed_for_invoice(invoice_data.id),
+                hide_payer=is_partner_tenant_request(),
             ),
             {},
         )

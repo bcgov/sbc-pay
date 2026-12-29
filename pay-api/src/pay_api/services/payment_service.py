@@ -217,6 +217,8 @@ class PaymentService:  # pylint: disable=too-few-public-methods
         corp_type = get_str_by_path(payment_request, "businessInfo/corpType")
         if not corp_type or not CodeService.is_express_checkout_enabled(corp_type):
             raise BusinessException(Error.EXPRESS_CHECKOUT_NOT_ENABLED)
+        if not user.tenant_key or user.tenant_key != CodeService.get_tenant_key(corp_type):
+            raise BusinessException(Error.EXPRESS_CHECKOUT_TENANT_MISMATCH)
 
         authorization = {
             "account": {
@@ -481,7 +483,7 @@ class PaymentService:  # pylint: disable=too-few-public-methods
         """Update invoice related records."""
         current_app.logger.debug("<update_invoice")
 
-        invoice = Invoice.find_by_id(invoice_id, skip_auth_check=False)
+        invoice = Invoice.find_by_id(invoice_id, skip_auth_check=False, allow_tenant_access=False)
         if is_apply_credit:
             cls._apply_credit(invoice)
         else:

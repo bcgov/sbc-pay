@@ -29,8 +29,8 @@ from pay_api.utils.constants import MAKE_PAYMENT
 from pay_api.utils.endpoints_enums import EndpointEnum
 from pay_api.utils.enums import Role
 from pay_api.utils.errors import Error
-from pay_api.utils.user_context import UserContext
-from pay_api.utils.util import get_str_by_path
+from pay_api.utils.user_context import UserContext, is_partner_tenant_request
+from pay_api.utils.util import get_str_by_path, hide_stub_account
 
 bp = Blueprint("INVOICE", __name__, url_prefix=f"{EndpointEnum.API_V1.value}/payment-requests")
 
@@ -104,10 +104,11 @@ def post_invoice_payment_link(invoice_id: int):
 def get_invoice(invoice_id):
     """Get the invoice records."""
     try:
-        response, status = (
-            InvoiceService.find_by_id(invoice_id, allow_linking_key=True).asdict(include_dynamic_fields=True),
-            HTTPStatus.OK,
-        )
+        invoice = InvoiceService.find_by_id(invoice_id, allow_linking_key=True)
+        response = invoice.asdict(include_dynamic_fields=True)
+        if is_partner_tenant_request():
+            hide_stub_account(response, hide_payer=True)
+        status = HTTPStatus.OK
     except BusinessException as exception:
         return exception.response()
     return jsonify(response), status
